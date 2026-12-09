@@ -13,6 +13,7 @@ from core.config import PipelineConfig
 from core.exceptions import InvalidInputError, MgatkError
 from core.pipeline import run_pipeline
 from data.blacklists import load_bed_positions
+from processing.readers import MITO_ALIASES, resolve_mito_contig
 from utils.utils import has_alignment_index, validate_bam_file, validate_barcode_file
 
 logger = logging.getLogger(__name__)
@@ -74,14 +75,20 @@ def _find_barcode_file(directory: Path) -> str | None:
 
 
 def load_panel_positions(panel_bed: str, mito_chr: str) -> frozenset[int]:
-    """1-based targeted positions from an amplicon panel BED."""
-    positions = load_bed_positions(panel_bed, mito_chr)
-    if not positions:
-        raise InvalidInputError(
-            f"Panel BED {panel_bed} defines no positions on {mito_chr}; "
-            "check the contig name in column 1"
-        )
-    return frozenset(positions)
+    """1-based targeted positions from an amplicon panel BED.
+
+    Loaded before the BAM resolves its mitochondrial contig, so a BED naming
+    a known alias (MT for a default chrM) must still match, as the BAM would.
+    """
+    aliases = MITO_ALIASES if mito_chr in MITO_ALIASES else ()
+    for contig in (mito_chr, *aliases):
+        positions = load_bed_positions(panel_bed, contig)
+        if positions:
+            return frozenset(positions)
+    raise InvalidInputError(
+        f"Panel BED {panel_bed} defines no positions on {mito_chr}; "
+        "check the contig name in column 1"
+    )
 
 
 def check_alignment(path: str, mito_chr: str, reference_filename: str | None = None) -> None:
@@ -98,7 +105,7 @@ def check_alignment(path: str, mito_chr: str, reference_filename: str | None = N
     except Exception as exc:
         raise InvalidInputError(f"Cannot read alignment {path}: {exc}") from exc
 
-    if mito_chr not in references:
+    if resolve_mito_contig(mito_chr, references) is None:
         raise InvalidInputError(
             f"Contig {mito_chr} is absent from {path}. Header contigs: "
             f"{', '.join(sorted(references)[:10]) or 'none'}"
@@ -120,13 +127,13 @@ def setup_file_logging(log_file_path):
     """Write application logs to one deterministic file."""
     root_logger = logging.getLogger()
     for handler in list(root_logger.handlers):
-        if getattr(handler, "_mgatk2_file_handler", False):
+        if handler.get_name() == "mgatk2":
             root_logger.removeHandler(handler)
             handler.close()
 
     file_handler = logging.FileHandler(log_file_path, mode="w")
     file_handler.setLevel(logging.INFO)
-    file_handler._mgatk2_file_handler = True
+    file_handler.set_name("mgatk2")
     formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
