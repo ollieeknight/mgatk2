@@ -66,7 +66,8 @@ jobs:
 
     - name: Lint
       run: |
-        pip install ruff vulture
+        pip install -e .[dev] vulture
         ruff check src/ tests/
         ruff format --check src/ tests/
         vulture src tests
+        ty check src/
