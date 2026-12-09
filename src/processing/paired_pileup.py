@@ -19,7 +19,7 @@ from core.exceptions import InvalidInputError
 from data.blacklists import load_bed_positions
 from file_io.paired_writers import write_paired_outputs
 from processing.fragments import resolve_fragment_observations
-from processing.readers import BAMReader
+from processing.readers import BAMReader, resolve_mito_contig
 
 logger = logging.getLogger(__name__)
 
@@ -44,14 +44,7 @@ def load_fasta_reference(reference_path: str, requested_chromosome: str) -> tupl
         raise InvalidInputError(f"Reference FASTA index not found: {path}.fai")
     try:
         with pysam.FastaFile(str(path)) as fasta:
-            chromosome = next(
-                (
-                    name
-                    for name in (requested_chromosome, "chrM", "MT", "M", "chrMT")
-                    if name in fasta.references
-                ),
-                None,
-            )
+            chromosome = resolve_mito_contig(requested_chromosome, fasta.references)
             if chromosome is None:
                 raise InvalidInputError(
                     f"No mitochondrial chromosome found in {path}; available: "
@@ -233,6 +226,12 @@ def run_paired_pipeline(config: PairedConfig) -> PairedResult:
         if config.custom_blacklist
         else set()
     )
+    # An empty blacklist would still be recorded as applied in the VCF header.
+    if config.custom_blacklist and not blacklist:
+        raise InvalidInputError(
+            f"Blacklist BED {config.custom_blacklist} defines no positions on {chromosome}; "
+            "check the contig name in column 1"
+        )
     tumor, tumor_stats = collect_sample_evidence(config.tumor, config, len(reference))
     normal, normal_stats = collect_sample_evidence(config.normal, config, len(reference))
     evidence = build_position_evidence(chromosome, reference, tumor, normal, config, blacklist)
