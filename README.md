@@ -485,7 +485,7 @@ Other current limitations:
 - The bundled NUMT BEDs are nuclear-side masking resources, not mitochondrial
   blacklists. Use `--custom-blacklist` for a chrM-side BED.
 
-### Migrating paired output to v1.4.1
+### Migrating paired output from v1.4.0
 
 `##mgatk2_qc` drops three fields that never varied, because shifted-reference
 input is not supported: `parameters.shifted_reference_supplied`,
@@ -512,6 +512,22 @@ and the callable BED are unchanged.
 | `.mt_qc.json` | removed; the same JSON is the `##mgatk2_qc=` header line |
 | `.paired.log` | removed; it restated the run summary printed to stdout |
 
+### Output changes in v1.6.0
+
+These change counts or calls on the same input. Rerun rather than mix outputs.
+v1.4.1 was never tagged, and the v1.5.0 tag was cut from a branch without UMI
+deduplication or the v1.4.1 changes; compare against v1.4.0.
+
+| Change | Effect |
+|---|---|
+| `--deduplication umi`, the `scrna` preset default | Reads collapse by cell and `UB` UMI instead of alignment start; reads without a UMI fall back to start and strand |
+| Single-cell matrices are sized from the BAM header's contig length | Contigs other than 16,569 bp (hg19 `chrM` 16,571, mm10 16,299) are no longer truncated or padded; `n_positions`/`mito_length` follow the header |
+| Single-cell deduplication runs after the MAPQ and sequence filters | A discarded low-MAPQ read no longer removes a usable read with the same key; `duplicate_reads` counts usable reads only |
+| `paired` breaks equal-quality mate overlaps by a read-name coin | Overlaps no longer default to the forward mate, so `SB` and `STRAND_BIAS` stop reporting a forward skew in short fragments |
+| `paired --custom-blacklist` with no rows on the resolved contig is an error | It previously applied nothing while the header still recorded a blacklist |
+| `call` no longer takes `--memory` | It could not change the output |
+| `--memory` estimates the summary temporaries too | Shards are narrower for the same budget; peak memory now stays within it |
+
 ## Contributing and releasing
 
 ```bash
@@ -519,7 +535,7 @@ make            # format, lint, test, and run the fixtures end to end
 python -m build # wheel and source distribution
 ```
 
-CI runs the same checks, plus vulture, on Python 3.10–3.13, and smoke-tests the
+CI runs the same checks, ty and vulture included, on Python 3.10–3.13, and smoke-tests the
 built wheel.
 Tagged releases build and publish the Docker image. Maintainer notes and the
 invariants worth knowing before changing anything live in

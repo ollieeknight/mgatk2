@@ -83,7 +83,7 @@ def test_agreeing_mates_count_once():
     observations, stats = fragment_observations([fragment], 20, 0)
 
     assert observations["position"].tolist() == [0, 1, 2, 3]
-    assert observations["strand"].tolist() == [0, 0, 0, 0]  # forward mate kept
+    assert len(set(observations["strand"].tolist())) == 1  # one mate kept throughout
     assert stats["overlap_agreements"] == 4
 
 
@@ -118,3 +118,23 @@ def test_end_trimming_and_insertions_keep_register():
     # the query without consuming the reference.
     assert observations["position"].tolist() == [100, 101, 102, 103, 104]
     assert observations["distance"].tolist() == [2, 3, 4, 2, 1]
+
+
+def test_tied_mates_do_not_favour_one_strand():
+    """Always keeping the forward mate turned every overlap into strand bias."""
+    fragments = [
+        Fragment(
+            f"read{index}",
+            [
+                _read(f"read{index}", "A", start=0, is_paired=True),
+                _read(f"read{index}", "A", start=0, reverse=True, is_paired=True),
+            ],
+        )
+        for index in range(200)
+    ]
+
+    strands = fragment_observations(fragments, 20, 0)[0]["strand"].tolist()
+
+    assert len(strands) == 200
+    assert 60 < sum(strands) < 140
+    assert strands == fragment_observations(fragments, 20, 0)[0]["strand"].tolist()

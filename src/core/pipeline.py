@@ -50,13 +50,16 @@ def load_barcodes(
     return barcodes, metadata
 
 
-def wants_tn5_report(barcode_metadata, assay) -> bool:
+def wants_tn5_report(barcode_metadata, assay, compute_tn5: bool = True) -> bool:
     """Whether the QC report should centre on Tn5 transposition.
 
-    A declared assay decides directly. Without one, fall back to the
-    historical inference: barcode metadata only comes from a 10x scATAC
-    singlecell.csv, so its presence implies ATAC.
+    Without cut sites (--no-tn5) there is nothing to plot. Otherwise a
+    declared assay decides directly; without one, fall back to the historical
+    inference: barcode metadata only comes from a 10x scATAC singlecell.csv,
+    so its presence implies ATAC.
     """
+    if not compute_tn5:
+        return False
     if assay is not None:
         return assay == "scatac"
     return barcode_metadata is not None
@@ -66,7 +69,7 @@ def run_metadata(
     config: PipelineConfig,
     assay: str | None,
     bam_path: str,
-    output_dir: str,
+    output_dir: str | Path,
     n_cells_input: int,
     n_cells_passed: int,
 ) -> dict:
@@ -106,7 +109,7 @@ def run_metadata(
 
 def run_pipeline(
     bam_path: str,
-    output_dir: str,
+    output_dir: str | Path,
     config: PipelineConfig,
     barcode_file: str | None = None,
     min_barcode_reads: int = 10,
@@ -123,16 +126,24 @@ def run_pipeline(
     # anything else reads the BAM.
     BAMReader(bam_path, config, check_barcode_tag=barcode_file != "bulk")
     barcodes, barcode_metadata = load_barcodes(barcode_file, bam_path, config, min_barcode_reads)
+    if not barcodes:
+        raise ProcessingError("No barcodes to count")
 
     if output_format == "hdf5":
         writer = IncrementalHDF5Writer(output_dir, config, barcodes, barcode_metadata)
     else:
         writer = IncrementalTextWriter(output_dir, config, barcodes)
 
-    totals = process_shards(bam_path, config, barcodes, writer)
+    try:
+        totals = process_shards(bam_path, config, barcodes, writer)
+        if not totals["cells_passed"]:
+            raise ProcessingError("No cells passed quality filters")
+    except BaseException:
+        # The HDF5 writer stages in $TMPDIR, which nothing else would clean up.
+        if isinstance(writer, IncrementalHDF5Writer):
+            writer.abort()
+        raise
     cells_passed = totals["cells_passed"]
-    if not cells_passed:
-        raise ProcessingError("No cells passed quality filters")
 
     if not config.skip_deduplication and totals["total_reads"]:
         logger.info(
@@ -157,7 +168,8 @@ def run_pipeline(
     if output_format == "hdf5" and barcodes != ["bulk"]:
         logger.info("Generating HTML QC report...")
         try:
-            generate_html_report(output_dir, title, tn5=wants_tn5_report(barcode_metadata, assay))
+            tn5 = wants_tn5_report(barcode_metadata, assay, config.compute_tn5)
+            generate_html_report(output_dir, title, tn5=tn5)
         except Exception as e:
             logger.warning("Failed to generate HTML report: %s", e)
 

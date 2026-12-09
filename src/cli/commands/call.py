@@ -2,7 +2,6 @@
 
 import logging
 import multiprocessing as mp
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import click
@@ -15,6 +14,25 @@ from ..options import singlecell_options
 from ..utils import check_alignment, determine_cores, run_pipeline_command
 
 logger = logging.getLogger(__name__)
+
+
+def _run_one_sample(arguments: dict) -> int:
+    """Process one bulk BAM in its own process.
+
+    Each sample owns a whole pipeline, including the root-logger file handler
+    that `setup_file_logging` installs, so samples must not share a process.
+    """
+    return run_pipeline_command(**arguments)
+
+
+def _run_samples(tasks: list[dict], workers: int) -> list[int]:
+    """Run every sample, each in a fresh process.
+
+    maxtasksperchild=1 retires a worker after one sample, so no two samples ever
+    share a process, even with a single worker.
+    """
+    with mp.get_context(MP_CONTEXT).Pool(workers, maxtasksperchild=1) as pool:
+        return pool.map(_run_one_sample, tasks, chunksize=1)
 
 
 @click.command(context_settings=CONTEXT_SETTINGS)
@@ -62,15 +80,7 @@ def call(bam_path, output_dir, ncores, dry_run, **options):
 
     workers = min(determine_cores(ncores), len(tasks))
     logger.info("Processing %s BAM files on %s worker(s)", len(tasks), workers)
-    # One process per sample: each installs its own root-logger file handler.
-    if workers <= 1:
-        statuses = [run_pipeline_command(**task) for task in tasks]
-    else:
-        with ProcessPoolExecutor(
-            max_workers=workers, mp_context=mp.get_context(MP_CONTEXT)
-        ) as pool:
-            futures = [pool.submit(run_pipeline_command, **task) for task in tasks]
-            statuses = [future.result() for future in futures]
+    statuses = _run_samples(tasks, workers)
 
     failed = [bam.name for bam, status in zip(bam_files, statuses, strict=True) if status]
     if failed:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -93,9 +94,10 @@ def fragment_observations(
 
     Returns parallel arrays (position, allele, strand, base_quality,
     mapping_quality, distance, orientation) plus overlap counts. Where mates
-    overlap and agree, the forward, higher-MAPQ observation of the best base
-    quality is kept. Where they disagree, the higher-quality base wins, and a
-    quality tie masks the position. Indels are deliberately not represented.
+    overlap and agree, the higher-MAPQ observation of the best base quality
+    is kept. Where they disagree, the higher-quality base wins, and a quality
+    tie masks the position. Remaining ties fall to a per-fragment strand coin.
+    Indels are deliberately not represented.
     """
     reads = [read for fragment in fragments for read in fragment.reads]
     fragment_of = np.repeat(np.arange(len(fragments)), [len(f.reads) for f in fragments])
@@ -161,15 +163,23 @@ def fragment_observations(
     best_high = _reduce(np.maximum, np.where(best, sorted_allele, -1), starts)
     keep = agree | (best_low == best_high)
 
-    # Within each group: best quality first, then forward, higher MAPQ, and (on
-    # disagreement only) further from the read end; ties fall to read order.
+    # Equal-quality mates tie constantly with binned qualities. Always keeping
+    # one strand would turn every overlap into strand bias, so a coin seeded by
+    # the read name (stable across runs, unlike hash()) picks the mate.
+    prefer_reverse = np.array(
+        [zlib.crc32(f.query_name.encode()) & 1 for f in fragments], dtype=np.int64
+    )[fragment_of][read_of]
+    off_coin = is_reverse != prefer_reverse
+
+    # Within each group: best quality first, then higher MAPQ, (on disagreement
+    # only) further from the read end, then the coin; ties fall to read order.
     tiebreak = np.where(agree[group], 0, -distance[order])
     ranked = np.lexsort(
         (
             np.arange(len(order)),
+            off_coin[order],
             tiebreak,
             -mapping_quality[order],
-            is_reverse[order],
             ~best,
             group,
         )

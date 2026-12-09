@@ -6,8 +6,10 @@ import pysam
 import pytest
 
 
-def _write_alignment(path: Path, reference: Path, reads: list[dict]) -> Path:
-    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrM", "LN": 40}]}
+def _write_alignment(
+    path: Path, reference: Path, reads: list[dict], contig: str = "chrM", length: int = 40
+) -> Path:
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": contig, "LN": length}]}
     mode = "wc" if path.suffix == ".cram" else "wb"
     kwargs = {"reference_filename": str(reference)} if mode == "wc" else {}
     with pysam.AlignmentFile(path, mode, header=header, **kwargs) as output:

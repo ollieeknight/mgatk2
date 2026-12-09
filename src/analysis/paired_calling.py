@@ -245,7 +245,7 @@ def construct_candidates(
         for row, value in zip(candidates, values.tolist(), strict=True):
             row[name] = value
 
-    q_values = benjamini_hochberg([row["enrich_p"] for row in candidates])
+    q_values = benjamini_hochberg([float(row["enrich_p"]) for row in candidates])
     for row, q_value in zip(candidates, q_values, strict=True):
         row["enrich_q"] = q_value
         row["qual"] = round(phred(q_value), 2)

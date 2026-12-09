@@ -138,11 +138,11 @@ class _Shard:
                         continue
 
                 # Filters kept in step with mgatk's filterClipBam.py.
-                if nh_max > 0 and read.has_tag("NH") and read.get_tag("NH") > nh_max:
+                if nh_max > 0 and read.has_tag("NH") and int(read.get_tag("NH")) > nh_max:
                     continue
                 if nm_max > 0:
                     nm = next(
-                        (read.get_tag(t) for t in ("NM", "nM") if read.has_tag(t)),
+                        (int(read.get_tag(t)) for t in ("NM", "nM") if read.has_tag(t)),
                         None,
                     )
                     if nm is not None and nm > nm_max:
@@ -192,7 +192,9 @@ class _Shard:
 
                 if tn5 is not None:
                     # Tn5 inserts at the read's outermost aligned reference base.
-                    cut = (read.reference_end - 1) if read.is_reverse else read.reference_start
+                    # reference_end is set: reads without a CIGAR were skipped above.
+                    end = read.reference_end or 0
+                    cut = (end - 1) if read.is_reverse else read.reference_start
                     if 0 <= cut < length:
                         tn5[cell, cut, strand] += 1
 
@@ -276,11 +278,14 @@ class _Shard:
         if max_bias >= 1.0:
             return  # a ratio can never exceed 1.0, so the filter is a no-op
 
-        # Same metric `paired` applies: |forward - reverse| / total.
-        totals = self.counts.sum(axis=3, keepdims=True)
-        imbalance = np.abs(np.diff(self.counts.astype(np.int64), axis=3))
-        biased = (imbalance > max_bias * totals) & (totals > 0)
-        self.counts[np.broadcast_to(biased, self.counts.shape)] = 0
+        # Same metric `paired` applies: |forward - reverse| / total. One cell at
+        # a time, so the temporaries stay outside the shard memory budget.
+        for cell_counts in self.counts:
+            forward = cell_counts[..., 0]
+            reverse = cell_counts[..., 1]
+            totals = forward + reverse
+            imbalance = np.maximum(forward, reverse) - np.minimum(forward, reverse)
+            cell_counts[(imbalance > max_bias * totals) & (totals > 0)] = 0
 
     def _summarise(self, total_reads: int, duplicates: int) -> ShardResult:
         length = self.config.mito_length

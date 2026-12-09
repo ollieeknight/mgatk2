@@ -100,8 +100,11 @@ def load_report_data(counts_file: Path, metadata_file: Path) -> dict:
         data["genome_coverage"] = f["genome_coverage"][:]
         data["total_bases"] = f["total_bases"][:]
         data["reference"] = [base.decode() for base in f["reference"][:]]
+        # The column exists only when the barcode CSV carried one.
         data["total_fragments"] = (
-            f["barcode_metadata"]["total"][:] if "barcode_metadata" in f else None
+            f["barcode_metadata"]["total"][:]
+            if "barcode_metadata" in f and "total" in f["barcode_metadata"]
+            else None
         )
 
     data["n_cells"] = len(data["mean_depth"])

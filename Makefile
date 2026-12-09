@@ -14,6 +14,7 @@ check:
 	$(BIN)ruff format src/ tests/
 	$(BIN)ruff check --fix src/ tests/
 	$(BIN)vulture src tests
+	$(BIN)ty check src/
 	$(BIN)pytest -q
 
 # One end-to-end run of every single-cell pipeline against the committed fixtures.

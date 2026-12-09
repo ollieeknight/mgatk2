@@ -160,7 +160,7 @@ class IncrementalHDF5Writer:
         )
 
         if self.barcode_metadata is not None:
-            self._write_barcode_metadata()
+            self._write_barcode_metadata(self.barcode_metadata)
 
         self.counts_file.close()
         self.metadata_file.close()
@@ -169,12 +169,12 @@ class IncrementalHDF5Writer:
         qc_dir.mkdir(exist_ok=True, parents=True)
         write_cell_stats(self.cell_stats, qc_dir / "cell_stats.csv")
 
-    def _write_barcode_metadata(self):
+    def _write_barcode_metadata(self, barcode_metadata):
         group = self.metadata_file.create_group("barcode_metadata")
-        source_order = {bc: i for i, bc in enumerate(self.barcode_metadata.get("barcode", []))}
+        source_order = {bc: i for i, bc in enumerate(barcode_metadata.get("barcode", []))}
         reorder = [source_order[bc] for bc in self.barcodes if bc in source_order]
 
-        for column, values_list in self.barcode_metadata.items():
+        for column, values_list in barcode_metadata.items():
             try:
                 values = np.array([values_list[i] for i in reorder])
                 if values.dtype == object or (len(values) and isinstance(values[0], str)):
@@ -182,6 +182,12 @@ class IncrementalHDF5Writer:
                 group.create_dataset(column, data=values, compression="gzip", compression_opts=4)
             except Exception as e:
                 logger.warning("Could not store metadata column '%s': %s", column, e)
+
+    def abort(self):
+        """Close and delete the staged files after a failed run."""
+        self.counts_file.close()
+        self.metadata_file.close()
+        shutil.rmtree(self.staging_dir, ignore_errors=True)
 
     def _publish_hdf5_files(self):
         """Move finalised HDF5 files from local staging to the target output directory."""

@@ -148,7 +148,9 @@ def callable_mask(
         normal.depth() >= config.min_normal_depth
     )
     callable_ &= ~np.isin(positions, list(blacklist))
-    callable_ &= ~np.array([unresolved_edge(p, length, config) for p in positions], dtype=bool)
+    callable_ &= ~np.array(
+        [unresolved_edge(p, length, config) for p in positions.tolist()], dtype=bool
+    )
     return callable_
 
 
@@ -172,6 +174,12 @@ def run_paired_pipeline(config: PairedConfig) -> PairedResult:
         if config.custom_blacklist
         else set()
     )
+    # An empty blacklist would still be recorded as applied in the VCF header.
+    if config.custom_blacklist and not blacklist:
+        raise InvalidInputError(
+            f"Blacklist BED {config.custom_blacklist} defines no positions on {chromosome}; "
+            "check the contig name in column 1"
+        )
     tumor, tumor_stats = collect_sample_evidence(config.tumor, config, len(reference))
     normal, normal_stats = collect_sample_evidence(config.normal, config, len(reference))
     callable_ = callable_mask(reference, tumor, normal, config, blacklist)

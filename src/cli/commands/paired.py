@@ -9,7 +9,7 @@ import click
 from cli.base import CONTEXT_SETTINGS
 from core.config import PairedConfig
 from core.exceptions import MgatkError
-from processing.paired_pileup import run_paired_pipeline
+from processing.paired_pileup import load_fasta_reference, run_paired_pipeline
 
 from ..options import paired_options
 from ..utils import check_alignment
@@ -34,6 +34,9 @@ def paired(verbose, dry_run, **options):
 
     try:
         if dry_run:
+            # REF comes from the FASTA, so its index and contig matter as much
+            # as either alignment's.
+            load_fasta_reference(config.reference, config.mito_chr)
             for alignment in (config.tumor, config.normal):
                 check_alignment(alignment, config.mito_chr, reference_filename=config.reference)
             click.echo("Configuration valid; both alignments readable; dry run complete.")

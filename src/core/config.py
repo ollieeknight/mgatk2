@@ -101,6 +101,8 @@ class PipelineConfig:
     # 1-based amplicon panel positions; coverage breadth is scoped to these.
     panel_positions: frozenset[int] | None = None
 
+    # Peak per position in a shard worker: uint32 base counts (4 bases x 2
+    # strands) and Tn5 cuts (2 strands), then the uint16 copies of both, the
+    # int64 depth, its float32 copy, and the uint16 depth _summarise returns.
     def bytes_per_cell(self) -> int:
-        # uint32 base counts (4 bases x 2 strands) plus uint32 Tn5 cuts (2 strands).
-        return self.mito_length * (4 * 2 + 2) * 4
+        return self.mito_length * ((4 * 2 + 2) * (4 + 2) + 8 + 4 + 2)
