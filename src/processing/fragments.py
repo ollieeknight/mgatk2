@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -144,6 +145,11 @@ def resolve_fragment_observations(
         ).items():
             by_position[position].append(observation)
 
+    # Equal-quality mates tie constantly with binned qualities. Always keeping
+    # one strand would turn every overlap into strand bias, so a coin seeded by
+    # the read name (stable across runs, unlike hash()) picks the mate.
+    prefer_reverse = bool(zlib.crc32(fragment.query_name.encode()) & 1)
+
     resolved = {}
     stats = {"overlap_positions": 0, "overlap_agreements": 0, "overlap_disagreements": 0}
     for position, observations in by_position.items():
@@ -158,19 +164,23 @@ def resolve_fragment_observations(
         bases = {observation.base for observation in observations}
         if len(bases) == 1:
             stats["overlap_agreements"] += 1
-            resolved[position] = sorted(
-                best, key=lambda observation: (observation.is_reverse, -observation.mapping_quality)
-            )[0]
-        elif len({observation.base for observation in best}) == 1:
-            stats["overlap_disagreements"] += 1
-            resolved[position] = sorted(
+            resolved[position] = min(
                 best,
                 key=lambda observation: (
-                    observation.is_reverse,
+                    -observation.mapping_quality,
+                    observation.is_reverse != prefer_reverse,
+                ),
+            )
+        elif len({observation.base for observation in best}) == 1:
+            stats["overlap_disagreements"] += 1
+            resolved[position] = min(
+                best,
+                key=lambda observation: (
                     -observation.mapping_quality,
                     -observation.distance_from_end,
+                    observation.is_reverse != prefer_reverse,
                 ),
-            )[0]
+            )
         else:
             stats["overlap_disagreements"] += 1
     return resolved, stats
