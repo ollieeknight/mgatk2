@@ -161,7 +161,7 @@ The reference allele table is inferred from aggregate counts across all cells.
 -bt, --barcode-tag TEXT      BAM tag holding the cell barcode [default: CB]
     --min-barcode-reads INT  Minimum reads per barcode when detecting them from the BAM [default: 10]
 -t, --threads INT            Concurrent shard workers, or concurrent BAMs for `call` [default: auto]
--m, --memory FLOAT           Memory budget in GB shared by the workers [default: 128]
+-m, --memory FLOAT           Memory budget in GB shared by the workers [default: 128] (not `call`)
 -q, --quality INT            Minimum base quality
     --mapq INT               Minimum mapping quality
 -c, --min-reads INT          Minimum deduplicated reads per cell (floored at 1)
@@ -180,8 +180,8 @@ The reference allele table is inferred from aggregate counts across all cells.
 
 `call` has no barcode options: it treats every `*.bam` in the input directory as
 one bulk sample, running one process per BAM so each keeps its own log file.
-Its `--memory` is accepted for compatibility but can never bind, because a bulk
-sample is a single cell and so never shards.
+It takes no `--memory`: a bulk sample is a single cell, so it never shards and a
+budget could never bind.
 
 The defaults that differ between the presets:
 
@@ -486,6 +486,19 @@ Other current limitations:
 | `.mt_qc.json` | removed; the same JSON is the `##mgatk2_qc=` header line |
 | `.paired.log` | removed; it restated the run summary printed to stdout |
 
+### Output changes after v1.4.0
+
+These change counts or calls on the same input. Rerun rather than mix outputs.
+
+| Change | Effect |
+|---|---|
+| Single-cell matrices are sized from the BAM header's contig length | Contigs other than 16,569 bp (hg19 `chrM` 16,571, mm10 16,299) are no longer truncated or padded; `n_positions`/`mito_length` follow the header |
+| Single-cell deduplication runs after the MAPQ and sequence filters | A discarded low-MAPQ read no longer removes a usable read with the same key; `duplicate_reads` counts usable reads only |
+| `paired` breaks equal-quality mate overlaps by a read-name coin | Overlaps no longer default to the forward mate, so `SB` and `STRAND_BIAS` stop reporting a forward skew in short fragments |
+| `paired --custom-blacklist` with no rows on the resolved contig is an error | It previously applied nothing while the header still recorded a blacklist |
+| `call` no longer takes `--memory` | It could not change the output |
+| `--memory` estimates the summary temporaries too | Shards are narrower for the same budget; peak memory now stays within it |
+
 ## Contributing and releasing
 
 ```bash
@@ -493,7 +506,7 @@ make            # format, lint, test, and run the fixtures end to end
 python -m build # wheel and source distribution
 ```
 
-CI repeats Ruff and the tests on Python 3.10–3.12 and builds both distributions.
+CI repeats Ruff, ty, and the tests on Python 3.10–3.13 and builds both distributions.
 Tagged releases build and publish the Docker image. Maintainer notes and the
 invariants worth knowing before changing anything live in
 [AGENTS.md](AGENTS.md).
