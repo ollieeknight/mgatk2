@@ -1,6 +1,7 @@
 """CLI options and decorators for mgatk2."""
 
 import logging
+from typing import Any
 
 import click
 
@@ -287,31 +288,26 @@ def singlecell_options(preset: str):
     """
     defaults = _PRESETS[preset]
     is_bulk = preset == "call"
+    input_kwargs: dict[str, Any] = (
+        {
+            "required": True,
+            "help": (
+                "Directory containing one BAM file per cell, each treated as an "
+                "independent bulk sample"
+            ),
+        }
+        if is_bulk
+        else {
+            "default": ".",
+            "help": (
+                "Input BAM file or 10x outs/ directory "
+                "[default: current directory, auto-detects possorted_bam.bam]"
+            ),
+        }
+    )
 
     options = [
-        click.option(
-            "--input",
-            "-i",
-            "bam_path",
-            **(
-                {
-                    "required": True,
-                    "help": (
-                        "Directory containing one BAM file per cell, each treated as an "
-                        "independent bulk sample"
-                    ),
-                }
-                if is_bulk
-                else {
-                    "default": ".",
-                    "help": (
-                        "Input BAM file or 10x outs/ directory "
-                        "[default: current directory, auto-detects possorted_bam.bam]"
-                    ),
-                }
-            ),
-            type=click.Path(exists=True),
-        ),
+        click.option("--input", "-i", "bam_path", type=click.Path(exists=True), **input_kwargs),
         click.option(
             "--genome",
             "-g",
@@ -398,21 +394,22 @@ def singlecell_options(preset: str):
             + " (default: auto-detect from SLURM or system)",
         ),
         click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging"),
-        click.option(
-            "--memory",
-            "-m",
-            "max_memory",
-            default=128,
-            type=float,
-            show_default=True,
-            help=(
-                # A bulk sample is one pseudo-cell, so it never shards and the
-                # budget can never bind.
-                "Accepted for compatibility; a bulk sample is a single cell, so "
-                "the budget never binds"
-                if is_bulk
-                else "Memory budget in GB shared by concurrent shard workers; sets shard width"
-            ),
+        # A bulk sample is one pseudo-cell, so it never shards and a memory
+        # budget could never bind: `call` takes no --memory.
+        *(
+            []
+            if is_bulk
+            else [
+                click.option(
+                    "--memory",
+                    "-m",
+                    "max_memory",
+                    default=128,
+                    type=float,
+                    show_default=True,
+                    help="Memory budget in GB shared by concurrent shard workers; sets shard width",
+                )
+            ]
         ),
         click.option(
             "--quality",
