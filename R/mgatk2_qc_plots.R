@@ -1,15 +1,21 @@
+# Usage: Rscript R/mgatk2_qc_plots.R <mgatk2 run output dir> [mgatk2 tenx output dir]
+# Run from the repository root. The optional tenx directory adds the Signac
+# section at the end.
+
 library(tidyverse)
 library(hdf5r)
 library(Matrix)
-library(Signac)
-library(Seurat)
 
 options(scipen = 999)
 
-source("~/code/mgatk2/R/mgatk2_functions.R")
+source("R/mgatk2_functions.R")
+
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) < 1) stop("Usage: Rscript R/mgatk2_qc_plots.R <run_dir> [tenx_dir]")
+tenx_dir <- if (length(args) >= 2) args[2] else NA
 
 # Load data
-mgatk_data <- read_mgatk_hdf5("code/mgatk2/tests/run_output/")
+mgatk_data <- read_mgatk_hdf5(args[1])
 
 # Calculate cell coverage stats
 cell_coverage_stats <- calculate_cell_coverage_stats(mgatk_data) %>%
@@ -36,7 +42,7 @@ mgatk_data <- recompute_reference_alleles(mgatk_data)
 
 position_coverage <- tibble(
   position = mgatk_data$positions,
-  mean_coverage = colMeans(mgatk_data$counts$coverage)
+  mean_coverage = Matrix::colMeans(mgatk_data$mats$coverage)
 )
 
 ggplot(position_coverage, aes(x = position, y = mean_coverage)) +
@@ -137,26 +143,30 @@ pheatmap(
   fontsize_row = 8
   )
 
-# seurat_object[['mgatk2']] <- CreateAssay5Object(allele_freq)
+# Signac interoperability, from the text output of `mgatk2 tenx`.
+if (!is.na(tenx_dir)) {
+  library(Signac)
+  library(Seurat)
 
-mito <- ReadMGATK(dir = 'code/mgatk2/tests/tenx_output/output/')
+  mito <- ReadMGATK(dir = file.path(tenx_dir, "output"))
 
-refallele <- mito$refallele
+  refallele <- mito$refallele
 
-seurat_object <-  CreateSeuratObject(counts = mito$counts, assay = 'mito')
+  seurat_object <-  CreateSeuratObject(counts = mito$counts, assay = 'mito')
 
-variable_sites <- IdentifyVariants(seurat_object, assay = "mito", refallele = refallele)
-VariantPlot(variants = variable_sites, min.cells = 2)
+  variable_sites <- IdentifyVariants(seurat_object, assay = "mito", refallele = refallele)
+  print(VariantPlot(variants = variable_sites, min.cells = 2))
 
-confident_variants <- subset(variable_sites, 
-                             subset = n_cells_conf_detected >= 2 & 
-                               strand_correlation >= 0.65 & 
-                               vmr > 0.01
-)
+  confident_variants <- subset(variable_sites, 
+                               subset = n_cells_conf_detected >= 2 & 
+                                 strand_correlation >= 0.65 & 
+                                 vmr > 0.01
+  )
 
-seurat_object <- AlleleFreq(seurat_object, assay = 'mito', variants = confident_variants$variant)
-seurat_object[['mgatk']] <- seurat_object[['alleles']]
+  seurat_object <- AlleleFreq(seurat_object, assay = 'mito', variants = confident_variants$variant)
+  seurat_object[['mgatk']] <- seurat_object[['alleles']]
 
-DefaultAssay(seurat_object) <- 'mgatk'
-seurat_object[['alleles']] <- NULL
-seurat_object[['mito']] <- NULL
+  DefaultAssay(seurat_object) <- 'mgatk'
+  seurat_object[['alleles']] <- NULL
+  seurat_object[['mito']] <- NULL
+}
