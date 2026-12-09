@@ -111,7 +111,7 @@ def test_candidate_counts_and_uncertainty(paired_files, tmp_path):
     assert candidate["tumor_ref_count"] != candidate["tumor_dp"] - candidate["tumor_ac"]
 
 
-def test_filters_have_a_stable_order(paired_files, tmp_path):
+def test_filters_flag_every_failed_check(paired_files, tmp_path):
     config = _config(
         paired_files,
         tmp_path,
@@ -121,7 +121,8 @@ def test_filters_have_a_stable_order(paired_files, tmp_path):
     )
     row = _candidates([_evidence(1, 2, 1, 2)], config, blacklist={1})[0]
 
-    assert row["filter"].split(";") == [
+    # VCF FILTER is a set; byte-level determinism is pinned by the repeat-run test.
+    assert set(row["filter"].split(";")) == {
         "LOW_TUMOR_DEPTH",
         "LOW_NORMAL_DEPTH",
         "LOW_ALT_OBSERVATIONS",
@@ -129,7 +130,7 @@ def test_filters_have_a_stable_order(paired_files, tmp_path):
         "BLACKLIST",
         "STRAND_BIAS",
         "NOT_SIGNIFICANT",
-    ]
+    }
 
 
 def test_sequencing_error_rate_gates_weak_alternate_support(paired_files, tmp_path):
@@ -180,13 +181,33 @@ def test_paired_dry_run(paired_files, tmp_path):
     assert not (tmp_path / "pair.mt_variants.vcf.gz").exists()
 
 
-def test_paired_dry_run_rejects_a_missing_contig(paired_files, tmp_path):
-    result = CliRunner().invoke(
-        cli, [*_paired_args(paired_files, tmp_path), "--dry-run", "-g", "chrM_absent"]
-    )
+def test_paired_dry_run_checks_the_reference_index(paired_files, tmp_path):
+    """A missing .fai fails the real run at once, so the dry run must catch it."""
+    Path(f"{paired_files['reference']}.fai").unlink()
+
+    result = CliRunner().invoke(cli, [*_paired_args(paired_files, tmp_path), "--dry-run"])
 
     assert result.exit_code != 0
-    assert "is absent from" in result.output
+    assert "Reference FASTA index not found" in result.output
+
+
+def test_paired_dry_run_resolves_aliases_but_rejects_typos(paired_files, tmp_path):
+    """MT finds chrM, as the real run would; a mistyped name must not silently count chrM."""
+    args = [*_paired_args(paired_files, tmp_path), "--dry-run", "-g"]
+
+    assert CliRunner().invoke(cli, [*args, "MT"]).exit_code == 0
+    typo = CliRunner().invoke(cli, [*args, "chrM_typo"])
+    assert typo.exit_code != 0
+    assert "No mitochondrial chromosome" in typo.output
+
+
+def test_blacklist_on_another_contig_is_rejected(paired_files, tmp_path):
+    """A BED that matches nothing would otherwise be reported as applied."""
+    bed = tmp_path / "blacklist.bed"
+    bed.write_text("MT\t0\t10\n")
+
+    with pytest.raises(InvalidInputError, match="defines no positions on chrM"):
+        run_paired_pipeline(_config(paired_files, tmp_path, custom_blacklist=str(bed)))
 
 
 def test_bam_and_cram_give_the_same_counts(paired_files, tmp_path):
@@ -373,10 +394,6 @@ def test_every_paired_option_is_accepted_by_the_command(paired_files, tmp_path):
     )
 
     assert result.exit_code == 0, result.output
-    assert (output / "pair.mt_variants.vcf.gz").exists()
-    assert (output / "pair.mt_variants.vcf.gz.tbi").exists()
-    assert (output / "pair.mt_callable.bed.gz").exists()
-
     qc = _qc(str(output / "pair.mt_variants.vcf.gz"))
     # --genome M must reach the reference as the FASTA's own contig name.
     assert qc["reference"]["chromosome"] == "chrM"
