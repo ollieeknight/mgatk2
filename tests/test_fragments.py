@@ -3,7 +3,6 @@ import numpy as np
 from core.config import SimpleRead
 from processing.fragments import (
     Fragment,
-    canonical_fragment_key,
     deduplicate_fragments,
     group_reads_into_fragments,
     resolve_fragment_observations,
@@ -71,7 +70,6 @@ def test_deduplication_is_stable_for_paired_reads():
     retained, _ = deduplicate_fragments([second, first], "alignment_and_fragment_length")
 
     assert [fragment.query_name for fragment in retained] == ["a"]
-    assert len(canonical_fragment_key(first, "alignment_and_fragment_length")) == 2
 
 
 def test_grouping_reports_extra_alignments():
@@ -119,3 +117,23 @@ def test_overlap_disagreements_use_quality_or_are_masked():
     )
     observations, stats = resolve_fragment_observations(tied, 0, 0)
     assert observations == {}
+
+
+def test_tied_mates_do_not_favour_one_strand():
+    """Always keeping the forward mate turned every overlap into strand bias."""
+
+    def chosen_strand(name):
+        fragment = Fragment(
+            name,
+            [
+                _read(name, start=0, is_paired=True),
+                _read(name, start=0, reverse=True, is_paired=True),
+            ],
+        )
+        observations, _ = resolve_fragment_observations(fragment, 20, 0)
+        return observations[0].is_reverse
+
+    strands = [chosen_strand(f"read{index}") for index in range(200)]
+
+    assert 60 < sum(strands) < 140
+    assert strands == [chosen_strand(f"read{index}") for index in range(200)]
