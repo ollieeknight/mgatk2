@@ -169,7 +169,7 @@ The reference allele table is inferred from aggregate counts across all cells.
 -e, --min-distance-from-end INT   Ignore bases this close to either read end
     --nh-max INT             Maximum NH tag; 0 disables, 1 matches mgatk [default: 0]
     --nm-max INT             Maximum NM/nM tag; 0 disables, 4 matches mgatk [default: 0]
--d, --deduplication CHOICE   alignment_and_fragment_length | alignment_start | none
+-d, --deduplication CHOICE   alignment_and_fragment_length | alignment_start | umi | none
 -f, --format CHOICE          hdf5 | txt
     --no-tn5                 Skip Tn5 cut site tracking, for RNA-seq or WGS
     --assay CHOICE           scatac | scrna | tapestri (`run` only)
@@ -180,8 +180,8 @@ The reference allele table is inferred from aggregate counts across all cells.
 
 `call` has no barcode options: it treats every `*.bam` in the input directory as
 one bulk sample, running one process per BAM so each keeps its own log file.
-It takes no `--memory`: a bulk sample is a single cell, so it never shards and a
-budget could never bind.
+It has no `--memory` either: a bulk sample is a single cell, so it never shards
+and a budget could never bind.
 
 The defaults that differ between the presets:
 
@@ -202,7 +202,7 @@ explicit flag always wins, and mgatk2 warns when the two disagree.
 
 | Option | `scatac` | `scrna` | `tapestri` |
 |---|---|---|---|
-| `--deduplication` | fragment length | alignment start | none |
+| `--deduplication` | fragment length | umi | none |
 | Tn5 tracking | on | off | off |
 | `--min-distance-from-end` | 5 | 5 | 0 |
 | `--barcode-tag` | `CB` | `CB` | `RG` |
@@ -211,9 +211,11 @@ Why each differs:
 
 - **scatac** is the historical default, and the only assay where Tn5 cut sites
   mean anything.
-- **scrna** has UMIs that coordinate deduplication cannot see. Start-only is the
-  closest approximation; prefer collapsing UMIs upstream and passing
-  `--deduplication none`.
+- **scrna** collapses reads sharing a cell barcode + UMI (`UB` tag), falling
+  back to `alignment_start` per-read when the tag is absent. Measured against
+  real 10x GEX data: the old `alignment_start` default overcounted chrM depth
+  2.49x (17.8M reads where true UMI collapse gives 7.2M), because independent
+  molecules that happen to start at the same base were wrongly merged.
 - **tapestri** is amplicon data. Every molecule from one amplicon shares a start
   coordinate, so coordinate deduplication would discard nearly all of them —
   the preset forces `none`. Fixed primer starts also make end trimming remove
@@ -265,6 +267,7 @@ used no panel.
 -i, --input-fasta FILE   Reference FASTA, plain or .gz [required]
 -o, --output-fasta FILE  Output FASTA; gzipped when the name ends in .gz [required]
 -g, --genome TEXT        hg38, hg19, GRCh38, GRCh37, mm10, mm9, GRCm38, GRCm37 [required]
+-v, --verbose            Verbose logging
 ```
 
 ```bash
@@ -274,20 +277,34 @@ mgatk2 hardmask-fasta -i GRCh38.fa -o GRCh38.numt_masked.fa.gz -g hg38
 This masks nuclear NUMT regions only, so it takes no mitochondrial arguments.
 Run it before building your alignment index: reads of nuclear mitochondrial
 origin otherwise mismap onto chrM and quietly inflate heteroplasmy.
+[docs/cellranger_reference.md](docs/cellranger_reference.md) builds a masked
+Cell Ranger ARC reference for GRCh38 and GRCm38 end to end.
 
 ## Deduplication
 
-Three strategies are available everywhere:
+Four strategies are available on `run`, `tenx`, and `call`; `paired` offers the
+first, second, and fourth (no UMI-aware option):
 
 1. **`alignment_and_fragment_length`** (default for `run`, `call`, and `paired`):
    duplicates share alignment start, strand, *and* template length. The most
    stringent option, and the right one for paired-end data.
 2. **`alignment_start`** (default for `tenx`): duplicates share alignment start
    and strand. Close to Picard MarkDuplicates, and matches original mgatk.
-3. **`none`**: keep every otherwise eligible alignment. Use this for input that
+3. **`umi`** (default for `--assay scrna`): duplicates share a cell barcode and
+   `UB` tag value within 500bp (a 12bp UMI can collide by chance across
+   unrelated loci on a 16.6kb contig; the window bounds the collapse to
+   plausible same-molecule fragmentation). Falls back to `alignment_start`
+   per-read when the tag is absent.
+4. **`none`**: keep every otherwise eligible alignment. Use this for input that
    is already deduplicated or UMI-consensus collapsed.
 
-Deduplication is applied per cell.
+Deduplication is applied per cell, after the MAPQ, NH/NM, and missing-sequence
+filters, so a read that fails a filter can never displace a duplicate that passes.
+
+The mitochondrial contig is taken from the BAM header: `-g` names it, and when
+that name is a mitochondrial spelling (`chrM`, `MT`, `M`, `chrMT`) absent from the
+header, whichever of those the header carries is used instead. Its length also
+comes from the header, so hg19's 16,571 bp chrM is counted in full.
 
 ## How the single-cell scan works
 
@@ -384,7 +401,7 @@ record for no reader.
 
 There is no sidecar JSON. The whole QC record — parameters, input paths and read
 statistics, reference checksum, per-substitution error rates, depth quantiles,
-candidate and callable-position counts, mgatk2 version, git commit, and the
+candidate and callable-position counts, mgatk2 version, and the
 command line — is one `##mgatk2_qc=` header line holding a single JSON object,
 and it survives a `bcftools` round trip:
 
@@ -468,6 +485,15 @@ Other current limitations:
 - The bundled NUMT BEDs are nuclear-side masking resources, not mitochondrial
   blacklists. Use `--custom-blacklist` for a chrM-side BED.
 
+### Migrating paired output from v1.4.0
+
+`##mgatk2_qc` drops three fields that never varied, because shifted-reference
+input is not supported: `parameters.shifted_reference_supplied`,
+`reference.shifted_reference_supplied`, and `reference.standard_reference`.
+`circular_edge.bases` becomes `circular_edge_bases`; its `status` was always
+`CIRCULAR_EDGE_UNRESOLVED`, which the VCF filter already records. VCF records
+and the callable BED are unchanged.
+
 ### Migrating paired output from v1.3
 
 | v1.3 | v1.4 |
@@ -486,12 +512,15 @@ Other current limitations:
 | `.mt_qc.json` | removed; the same JSON is the `##mgatk2_qc=` header line |
 | `.paired.log` | removed; it restated the run summary printed to stdout |
 
-### Output changes in v1.5.0
+### Output changes in v1.6.0
 
 These change counts or calls on the same input. Rerun rather than mix outputs.
+v1.4.1 was never tagged, and the v1.5.0 tag was cut from a branch without UMI
+deduplication or the v1.4.1 changes; compare against v1.4.0.
 
 | Change | Effect |
 |---|---|
+| `--deduplication umi`, the `scrna` preset default | Reads collapse by cell and `UB` UMI instead of alignment start; reads without a UMI fall back to start and strand |
 | Single-cell matrices are sized from the BAM header's contig length | Contigs other than 16,569 bp (hg19 `chrM` 16,571, mm10 16,299) are no longer truncated or padded; `n_positions`/`mito_length` follow the header |
 | Single-cell deduplication runs after the MAPQ and sequence filters | A discarded low-MAPQ read no longer removes a usable read with the same key; `duplicate_reads` counts usable reads only |
 | `paired` breaks equal-quality mate overlaps by a read-name coin | Overlaps no longer default to the forward mate, so `SB` and `STRAND_BIAS` stop reporting a forward skew in short fragments |
@@ -506,7 +535,8 @@ make            # format, lint, test, and run the fixtures end to end
 python -m build # wheel and source distribution
 ```
 
-CI repeats Ruff, ty, and the tests on Python 3.10–3.13 and builds both distributions.
+CI runs the same checks, ty and vulture included, on Python 3.10–3.13, and smoke-tests the
+built wheel.
 Tagged releases build and publish the Docker image. Maintainer notes and the
 invariants worth knowing before changing anything live in
 [AGENTS.md](AGENTS.md).

@@ -92,24 +92,14 @@ def load_panel_positions(panel_bed: str, mito_chr: str) -> frozenset[int]:
 
 
 def check_alignment(path: str, mito_chr: str, reference_filename: str | None = None) -> None:
-    """Open an alignment and confirm it can supply the requested contig.
-
-    A dry run that never opens the input cannot catch the two failures that
-    waste a whole run: a missing index and a mitochondrial contig named
-    something other than what was asked for. Indexing is left to the real run,
-    so a dry run creates no files.
-    """
+    """Dry-run check: the contig and an index exist. Creates no files, indexes included."""
     try:
         with pysam.AlignmentFile(path, reference_filename=reference_filename) as alignment:
-            references = set(alignment.references)
+            references = alignment.references
     except Exception as exc:
         raise InvalidInputError(f"Cannot read alignment {path}: {exc}") from exc
 
-    if resolve_mito_contig(mito_chr, references) is None:
-        raise InvalidInputError(
-            f"Contig {mito_chr} is absent from {path}. Header contigs: "
-            f"{', '.join(sorted(references)[:10]) or 'none'}"
-        )
+    resolve_mito_contig(references, mito_chr, path)
     if not has_alignment_index(path):
         raise InvalidInputError(f"No index beside {path}; the run would have to build one")
 
@@ -195,6 +185,7 @@ def run_pipeline_command(
             nm_max=nm_max,
             skip_deduplication=dedup_mode == "none",
             use_fragment_length_dedup=dedup_mode == "alignment_and_fragment_length",
+            use_umi_dedup=dedup_mode == "umi",
             n_cores=determine_cores(ncores),
             max_memory_gb=max_memory,
             min_reads_per_cell=min_reads,

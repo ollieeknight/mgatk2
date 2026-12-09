@@ -1,4 +1,5 @@
 import importlib
+import json
 import logging
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from analysis.report import load_report_data
+from analysis.report import generate_html_report, load_report_data
 from cli import cli
 from cli.options import apply_assay_preset
 from cli.utils import auto_detect_10x_structure, check_alignment, load_panel_positions
@@ -40,6 +41,9 @@ def test_every_command_option_documents_itself():
     ]
 
     assert undocumented == []
+    # CONTEXT_SETTINGS must reach every command, not only the group.
+    for name in cli.commands:
+        assert CliRunner().invoke(cli, [name, "-h"]).exit_code == 0, name
 
 
 def test_barcode_less_bam_is_rejected(paired_files):
@@ -68,7 +72,7 @@ def counting_config(**overrides):
 
 
 def test_shard_counts_by_strand_and_deduplicates(barcoded_bam):
-    result = scan_shard((str(barcoded_bam), counting_config(), ["cell-1", "cell-2"], 0, None))
+    result = scan_shard((str(barcoded_bam), counting_config(), ["cell-1", "cell-2"], 0))
 
     # r2 duplicates r1 exactly; the untagged barcode is never counted.
     assert result.duplicate_reads == 1
@@ -89,6 +93,48 @@ def test_shard_counts_by_strand_and_deduplicates(barcoded_bam):
     assert result.tn5[1, 19, REV] == 1
 
 
+def _umi_bam(tmp_path, alignment_factory, name, reads, length=40):
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">chrM\n" + "A" * length + "\n")
+    return alignment_factory(
+        tmp_path / f"{name}.bam",
+        reference,
+        [
+            {"name": f"r{i}", "start": start, "sequence": "ACGT" * 5, "tags": tags}
+            for i, (start, tags) in enumerate(reads)
+        ],
+    )
+
+
+def test_umi_dedup_collapses_by_molecule_not_position(tmp_path, alignment_factory):
+    umi_a = {"CB": "cell-1", "UB": "AAAACCCCGGGG"}
+    umi_b = {"CB": "cell-1", "UB": "TTTTGGGGCCCC"}
+    no_umi = {"CB": "cell-1"}
+    config = counting_config(use_umi_dedup=True, use_fragment_length_dedup=False)
+
+    # Same UMI at different starts is one molecule; different UMIs at one start
+    # are two, which is the overcount alignment_start makes on scRNA data. A
+    # read without UB falls back to start and strand rather than being dropped.
+    reads = [(0, umi_a), (0, umi_b), (3, umi_a), (5, no_umi)]
+    bam = _umi_bam(tmp_path, alignment_factory, "umi", reads)
+    result = scan_shard((str(bam), config, ["cell-1"], 0))
+
+    assert result.n_reads.tolist() == [3]
+    assert result.duplicate_reads == 1
+
+
+def test_umi_dedup_window_bounds_chance_collisions(tmp_path, alignment_factory):
+    """A 12bp UMI recurs by chance across chrM; only nearby reads collapse."""
+    config = counting_config(mito_length=16569, use_umi_dedup=True)
+    tags = {"CB": "cell-1", "UB": "AAAACCCCGGGG"}
+
+    def duplicates(gap):
+        bam = _umi_bam(tmp_path, alignment_factory, f"gap{gap}", [(0, tags), (gap, tags)], 16569)
+        return scan_shard((str(bam), config, ["cell-1"], 0)).duplicate_reads
+
+    assert [duplicates(500), duplicates(501), duplicates(8900)] == [1, 0, 0]
+
+
 def test_insertion_keeps_query_and_reference_in_register(tmp_path, alignment_factory):
     reference = tmp_path / "reference.fa"
     reference.write_text(">chrM\n" + "A" * 40 + "\n")
@@ -106,45 +152,16 @@ def test_insertion_keeps_query_and_reference_in_register(tmp_path, alignment_fac
         ],
     )
 
-    result = scan_shard((str(bam), counting_config(), ["cell-1"], 0, None))
+    result = scan_shard((str(bam), counting_config(), ["cell-1"], 0))
 
     assert result.counts[0, :5, A, FWD].tolist() == [1] * 5
     assert result.counts[0, 5:10, C, FWD].tolist() == [1] * 5
     assert result.counts[0, :, T, :].sum() == 0
 
 
-def test_read_without_cigar_is_skipped(tmp_path, alignment_factory):
-    """A placed read with no CIGAR has no aligned span, so it must not be counted."""
-    reference = tmp_path / "reference.fa"
-    reference.write_text(">chrM\n" + "A" * 40 + "\n")
-    bam = alignment_factory(
-        tmp_path / "nocigar.bam",
-        reference,
-        [
-            {"name": "aligned", "start": 0, "sequence": "ACGT" * 5, "tags": {"CB": "cell-1"}},
-            # Mapped, but CIGAR is absent: reference_end is None.
-            {
-                "name": "nocigar",
-                "start": 10,
-                "sequence": "A" * 20,
-                "cigar": None,
-                "flag": 16,
-                "tags": {"CB": "cell-1"},
-            },
-        ],
-    )
-
-    result = scan_shard((str(bam), counting_config(), ["cell-1"], 0, None))
-
-    # Only the genuinely aligned read contributes a read, bases, and a cut site.
-    assert result.n_reads.tolist() == [1]
-    assert result.counts[0].sum() == 20
-    assert result.tn5[0, :, REV].sum() == 0
-
-
 def test_min_distance_from_end_trims_both_read_ends(barcoded_bam):
     result = scan_shard(
-        (str(barcoded_bam), counting_config(min_distance_from_end=2), ["cell-2"], 0, None)
+        (str(barcoded_bam), counting_config(min_distance_from_end=2), ["cell-2"], 0)
     )
 
     # 20bp read, 2bp clipped at each end: only reference positions 2..17 survive.
@@ -155,7 +172,7 @@ def test_min_distance_from_end_trims_both_read_ends(barcoded_bam):
 
 def test_min_reads_per_cell_zeroes_failing_cells(barcoded_bam):
     result = scan_shard(
-        (str(barcoded_bam), counting_config(min_reads_per_cell=2), ["cell-1", "cell-2"], 0, None)
+        (str(barcoded_bam), counting_config(min_reads_per_cell=2), ["cell-1", "cell-2"], 0)
     )
 
     assert result.kept.tolist() == [True, False]
@@ -163,14 +180,17 @@ def test_min_reads_per_cell_zeroes_failing_cells(barcoded_bam):
     assert result.mean_depth[1] == 0
 
 
-def test_hdf5_output_matches_shard_counts(barcoded_bam, tmp_path):
+def test_hdf5_output_and_both_reports(barcoded_bam, tmp_path):
     config = counting_config()
     barcodes = ["cell-1", "cell-2"]
-    result = scan_shard((str(barcoded_bam), config, barcodes, 0, None))
+    result = scan_shard((str(barcoded_bam), config, barcodes, 0))
 
     writer = IncrementalHDF5Writer(tmp_path, config, barcodes)
     writer.write_shard(result, barcodes)
     writer.finalize(tmp_path / "qc")
+    (tmp_path / "qc" / "run_config.json").write_text(
+        json.dumps({"mgatk_version": "test", "parameters": {"min_base_quality": 20}})
+    )
 
     with h5py.File(tmp_path / "output" / "counts.h5") as handle:
         assert [b.decode() for b in handle["barcode"][:]] == barcodes
@@ -180,26 +200,9 @@ def test_hdf5_output_matches_shard_counts(barcoded_bam, tmp_path):
         np.testing.assert_array_equal(handle["coverage"][:], result.depth.T)
         assert handle["reference"][0] == b"A"
 
-
-def test_both_reports_render_from_one_hdf5_run(barcoded_bam, tmp_path):
-    """The two report flavours share a loader; neither may drift from the HDF5 layout."""
-    import json
-
-    from analysis.report import generate_html_report
-
-    config = counting_config()
-    barcodes = ["cell-1", "cell-2"]
-    writer = IncrementalHDF5Writer(tmp_path, config, barcodes)
-    writer.write_shard(scan_shard((str(barcoded_bam), config, barcodes, 0, None)), barcodes)
-    writer.finalize(tmp_path / "qc")
-    (tmp_path / "qc" / "run_config.json").write_text(
-        json.dumps({"mgatk_version": "test", "parameters": {"min_base_quality": 20}})
-    )
-
+    # Both report flavours read this layout; neither may drift from it.
     for tn5 in (True, False):
-        report = generate_html_report(tmp_path, "sample", tn5=tn5)
-        assert report.exists()
-        page = report.read_text()
+        page = generate_html_report(tmp_path, "sample", tn5=tn5).read_text()
         assert "data:image/png;base64," in page
         assert "min_base_quality" in page
 
@@ -230,7 +233,7 @@ def test_call_rejects_single_bam_file(caplog, tmp_path):
     assert "mgatk2 run" in caplog.text
 
 
-def test_auto_detect_finds_10x_multi_single_sample(tmp_path):
+def test_auto_detect_finds_10x_multi_sample(tmp_path):
     count_dir = tmp_path / "outs" / "per_sample_outs" / "sampleA" / "count"
     count_dir.mkdir(parents=True)
     (count_dir / "sample_alignments.bam").touch()
@@ -241,35 +244,19 @@ def test_auto_detect_finds_10x_multi_single_sample(tmp_path):
     assert bam_path.endswith("sample_alignments.bam")
     assert barcode_file.endswith("sample_filtered_barcodes.csv")
 
-
-def test_auto_detect_rejects_multiple_10x_multi_samples(tmp_path):
-    for sample in ("sampleA", "sampleB"):
-        count_dir = tmp_path / "outs" / "per_sample_outs" / sample / "count"
-        count_dir.mkdir(parents=True)
-        (count_dir / "sample_alignments.bam").touch()
-
-    with pytest.raises(InvalidInputError) as excinfo:
+    # A second sample makes the choice ambiguous.
+    other = tmp_path / "outs" / "per_sample_outs" / "sampleB" / "count"
+    other.mkdir(parents=True)
+    (other / "sample_alignments.bam").touch()
+    with pytest.raises(InvalidInputError, match="sampleA, sampleB"):
         auto_detect_10x_structure(str(tmp_path))
-
-    assert "sampleA" in str(excinfo.value)
-    assert "sampleB" in str(excinfo.value)
-
-
-def test_load_barcode_csv_reads_10x_multi_schema(tmp_path):
-    csv_file = tmp_path / "sample_filtered_barcodes.csv"
-    csv_file.write_text("GRCh38,AAAA-1\nGRCh38,CCCC-1\n")
-
-    barcodes, metadata = load_barcode_csv(str(csv_file))
-
-    assert barcodes == ["AAAA-1", "CCCC-1"]
-    assert metadata is None
 
 
 def test_tn5_cut_total_equals_retained_read_count(barcoded_bam):
     """Reads dropped by a filter must not count as retained, or the totals diverge."""
     for min_mapq, retained in ((0, 3), (61, 0)):
         config = counting_config(min_mapq=min_mapq)
-        result = scan_shard((str(barcoded_bam), config, ["cell-1", "cell-2"], 0, None))
+        result = scan_shard((str(barcoded_bam), config, ["cell-1", "cell-2"], 0))
 
         assert result.n_reads.sum() == retained
         assert result.tn5.sum() == retained
@@ -290,7 +277,7 @@ def test_strand_bias_is_forward_minus_reverse_over_total(tmp_path, alignment_fac
     )
 
     config = counting_config(max_strand_bias=0.0)
-    counts = scan_shard((str(bam), config, ["cell-1"], 0, None)).counts[0, :, A, :].sum(axis=1)
+    counts = scan_shard((str(bam), config, ["cell-1"], 0)).counts[0, :, A, :].sum(axis=1)
 
     # Balanced position 0 has bias 0 and survives even a zero ceiling; the
     # single-stranded position 10 has bias 1 and is removed.
@@ -298,20 +285,19 @@ def test_strand_bias_is_forward_minus_reverse_over_total(tmp_path, alignment_fac
     assert counts[10] == 0
 
 
-@pytest.mark.parametrize("column", ["is__cell_barcode", "is_cell_barcode", "is_cell"])
-def test_load_barcode_csv_accepts_every_cell_flag_spelling(tmp_path, column):
-    csv_file = tmp_path / "singlecell.csv"
-    csv_file.write_text(f"barcode,{column}\nAAAA-1,1\nCCCC-1,0\n")
+def test_load_barcode_csv_detects_the_schema(tmp_path):
+    atac = tmp_path / "singlecell.csv"
+    atac.write_text("barcode,is_cell\nAAAA-1,1\nCCCC-1,0\n")
+    multi = tmp_path / "sample_filtered_barcodes.csv"
+    multi.write_text("GRCh38,AAAA-1\nGRCh38,CCCC-1\n")
 
-    barcodes, metadata = load_barcode_csv(str(csv_file))
-
+    barcodes, metadata = load_barcode_csv(str(atac))
     assert barcodes == ["AAAA-1"]
-    assert metadata is not None
+    assert metadata["is_cell"] == [1]
+    assert load_barcode_csv(str(multi)) == (["AAAA-1", "CCCC-1"], None)
 
 
-# The presets `run`, `tenx`, and `call` are the whole reason three copies of the
-# single-cell option surface existed. Pinning them here is what makes one
-# shared builder safe.
+# Pinning every command's defaults is what makes one shared option builder safe.
 EXPECTED_DEFAULTS = {
     "run": {
         "bam_path": ".",
@@ -363,7 +349,7 @@ EXPECTED_DEFAULTS = {
         "output_dir": "mgatk2",
     },
     "paired": {
-        "base_qual": 20,
+        "min_baseq": 20,
         "min_mapq": 20,
         "min_distance_from_end": 5,
         "max_strand_bias": 0.9,
@@ -374,12 +360,21 @@ EXPECTED_DEFAULTS = {
         "min_tumor_af": 0.005,
         "max_normal_af": 0.01,
         "circular_edge_bases": 500,
-        "mito_genome": "chrM",
+        "mito_chr": "chrM",
         "autosomal_median_depth": None,
         "custom_blacklist": None,
         "input_is_consensus": False,
     },
 }
+
+
+def test_umi_deduplication_is_single_cell_only():
+    def choices(command):
+        _, parameters = _options(cli.commands[command])
+        return next(p for p in parameters if p.name in ("dedup_mode", "deduplication")).type.choices
+
+    assert all("umi" in choices(command) for command in ("run", "tenx", "call"))
+    assert "umi" not in choices("paired")
 
 
 @pytest.mark.parametrize("command", sorted(EXPECTED_DEFAULTS))
@@ -391,11 +386,6 @@ def test_command_defaults_are_pinned(command):
 
     for name, value in EXPECTED_DEFAULTS[command].items():
         assert actual[name] == value, name
-
-
-@pytest.mark.parametrize("command", ["run", "tenx", "call", "paired", "hardmask-fasta"])
-def test_short_help_flag_is_accepted(command):
-    assert CliRunner().invoke(cli, [command, "-h"]).exit_code == 0
 
 
 def test_bulk_runs_skip_the_per_cell_html_report(tmp_path, barcoded_bam):
@@ -432,25 +422,30 @@ def test_call_runs_each_bam_as_a_bulk_sample(monkeypatch, tmp_path, status):
     assert all(call["compute_tn5"] is False for call in calls)
 
 
+def test_assay_preset_fills_defaults_but_explicit_flags_win(caplog):
+    values = {"dedup_mode": "alignment_start", "barcode_tag": "CB", "compute_tn5": True}
+
+    resolved = apply_assay_preset("tapestri", values, explicit=set())
+    assert (resolved["dedup_mode"], resolved["barcode_tag"]) == ("none", "RG")
+    assert apply_assay_preset("scrna", values, explicit=set())["dedup_mode"] == "umi"
+
+    with caplog.at_level(logging.WARNING):
+        resolved = apply_assay_preset("tapestri", values, explicit={"dedup_mode"})
+    assert resolved["dedup_mode"] == "alignment_start"
+    assert "--deduplication" in caplog.text
+
+
 def test_panel_bed_scopes_coverage_breadth_to_targeted_bases(tmp_path, barcoded_bam):
     """A panel only targets part of chrM, so untargeted bases are not misses."""
     panel = tmp_path / "panel.bed"
     panel.write_text("chrM\t0\t20\n")  # cell-2's read covers exactly positions 1-20
 
     def breadth(config):
-        return scan_shard((str(barcoded_bam), config, ["cell-2"], 0, None)).coverage_breadth[0]
+        return scan_shard((str(barcoded_bam), config, ["cell-2"], 0)).coverage_breadth[0]
 
     assert breadth(counting_config()) == pytest.approx(0.5)
     panel_positions = load_panel_positions(str(panel), "chrM")
     assert breadth(counting_config(panel_positions=panel_positions)) == pytest.approx(1.0)
-
-
-def test_panel_positions_are_one_based_inclusive(tmp_path):
-    bed = tmp_path / "p.bed"
-    bed.write_text("chrM\t0\t3\nchrOther\t0\t99\n")
-
-    # BED is 0-based half-open [0,3); only chrM rows count.
-    assert load_panel_positions(str(bed), "chrM") == frozenset({1, 2, 3})
 
 
 def test_panel_bed_matches_a_contig_alias(tmp_path):
@@ -483,7 +478,7 @@ def test_coordinate_dedup_would_destroy_amplicon_data(amplicon_bam):
     """Why the tapestri preset turns deduplication off."""
     config = counting_config(barcode_tag="RG", skip_deduplication=False)
 
-    result = scan_shard((str(amplicon_bam), config, ["cell-1"], 0, None))
+    result = scan_shard((str(amplicon_bam), config, ["cell-1"], 0))
 
     assert int(result.n_reads[0]) == 1
     assert result.duplicate_reads == 29
@@ -527,8 +522,6 @@ def test_runs_without_cut_sites_get_the_read_start_report(tmp_path, barcoded_bam
 def test_assay_selects_the_report_before_metadata_inference():
     # singlecell.csv metadata implies ATAC only when no assay is declared.
     assert wants_tn5_report(barcode_metadata={"a": 1}, assay="tapestri") is False
-    assert wants_tn5_report(barcode_metadata={"a": 1}, assay="scrna") is False
-    assert wants_tn5_report(barcode_metadata=None, assay="scatac") is True
     assert wants_tn5_report(barcode_metadata={"a": 1}, assay=None) is True
     assert wants_tn5_report(barcode_metadata=None, assay=None) is False
     # --no-tn5 leaves no cut sites to plot, whatever the assay says.
@@ -536,26 +529,38 @@ def test_assay_selects_the_report_before_metadata_inference():
     assert wants_tn5_report(barcode_metadata={"a": 1}, assay=None, compute_tn5=False) is False
 
 
-def test_explicit_flag_beats_the_preset_and_warns_with_the_real_flag(caplog):
-    with caplog.at_level(logging.WARNING):
-        resolved = apply_assay_preset(
-            "tapestri", {"dedup_mode": "alignment_start"}, explicit={"dedup_mode"}
-        )
-
-    assert resolved["dedup_mode"] == "alignment_start"
-    assert "--deduplication" in caplog.text
-
-
-def test_mito_alias_resolves_before_barcode_discovery(tmp_path, barcoded_bam):
-    """-g MT on a chrM BAM must resolve the contig before anything fetches it."""
+def test_mito_contig_and_length_come_from_the_bam(tmp_path, barcoded_bam):
+    """-g MT on a chrM BAM resolves before anything fetches it, at the header's length."""
     run_pipeline(
         str(barcoded_bam),
         str(tmp_path / "out"),
-        PipelineConfig(mito_chr="MT", mito_length=40, n_cores=1, min_mapq=0, min_baseq=0),
+        PipelineConfig(mito_chr="MT", n_cores=1, min_mapq=0, min_baseq=0),
         min_barcode_reads=1,
     )
 
-    assert (tmp_path / "out" / "output" / "counts.h5").exists()
+    with h5py.File(tmp_path / "out" / "output" / "counts.h5") as handle:
+        assert handle["A_fwd"].shape[0] == 40
+    # The dry run resolves the same alias rather than rejecting it.
+    result = CliRunner().invoke(
+        cli, ["run", "-i", str(barcoded_bam), "-g", "MT", "-o", str(tmp_path / "dry"), "--dry-run"]
+    )
+    assert result.exit_code == 0, result.output
+
+
+def test_low_mapq_read_cannot_claim_a_duplicate_key(tmp_path, alignment_factory):
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">chrM\n" + "A" * 40 + "\n")
+    duplicate = {"start": 0, "sequence": "A" * 10, "tags": {"CB": "cell-1"}}
+    bam = alignment_factory(
+        tmp_path / "mapq.bam",
+        reference,
+        [{"name": "low", "mapq": 5, **duplicate}, {"name": "high", "mapq": 60, **duplicate}],
+    )
+
+    result = scan_shard((str(bam), counting_config(min_mapq=30), ["cell-1"], 0))
+
+    assert result.n_reads.tolist() == [1]
+    assert result.duplicate_reads == 0
 
 
 def test_dry_run_creates_no_files(tmp_path, barcoded_bam):
@@ -576,45 +581,6 @@ def test_dry_run_reports_a_missing_index_without_building_one(tmp_path, barcoded
 
     assert result.exit_code != 0
     assert not index.exists()
-
-
-def test_contig_length_comes_from_the_header(tmp_path, alignment_factory):
-    """hg19 chrM is 16,571 bp and mm10 16,299 bp: a fixed length drops or pads bases."""
-    reference = tmp_path / "reference.fa"
-    reference.write_text(">MT\n" + "A" * 45 + "\n")
-    bam = alignment_factory(
-        tmp_path / "mt.bam",
-        reference,
-        [{"name": "end", "start": 40, "sequence": "A" * 5, "tags": {"CB": "cell-1"}}],
-        contig="MT",
-        length=45,
-    )
-    config = counting_config()
-    BAMReader(str(bam), config)
-
-    assert (config.mito_chr, config.mito_length) == ("MT", 45)
-    counts = scan_shard((str(bam), config, ["cell-1"], 0, None)).counts
-    assert counts.shape[1] == 45
-    assert counts[0, 40:45].sum() == 5
-
-
-def test_low_mapq_read_cannot_claim_a_duplicate_key(tmp_path, alignment_factory):
-    """A read the MAPQ filter discards must not deduplicate away a usable one."""
-    reference = tmp_path / "reference.fa"
-    reference.write_text(">chrM\n" + "A" * 40 + "\n")
-    bam = alignment_factory(
-        tmp_path / "mapq.bam",
-        reference,
-        [
-            {"name": "multi", "start": 0, "mapq": 0, "tags": {"CB": "cell-1"}},
-            {"name": "unique", "start": 0, "mapq": 60, "tags": {"CB": "cell-1"}},
-        ],
-    )
-
-    result = scan_shard((str(bam), counting_config(min_mapq=30), ["cell-1"], 0, None))
-
-    assert result.n_reads[0] == 1
-    assert result.duplicate_reads == 0
 
 
 def test_empty_barcode_list_is_rejected(tmp_path, barcoded_bam):

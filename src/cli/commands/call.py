@@ -42,21 +42,18 @@ def call(bam_path, output_dir, ncores, dry_run, **options):
     input_path = Path(bam_path)
     if input_path.is_file():
         logger.error(
-            f"'call' expects a directory of one-BAM-per-cell files, not a single BAM: {bam_path}"
-        )
-        logger.info(
-            "Try: mgatk2 run -i <bam> for a single multi-cell BAM (e.g. Tapestri/10x .cells.bam)"
+            "'call' expects a directory of one-BAM-per-cell files, not a single BAM: %s. "
+            "Use mgatk2 run -i <bam> for a single multi-cell BAM.",
+            bam_path,
         )
         raise SystemExit(1)
 
     bam_files = sorted(input_path.glob("*.bam"))
     if not bam_files:
-        logger.error(f"No BAM files (*.bam) found in directory: {bam_path}")
+        logger.error("No BAM files (*.bam) found in directory: %s", bam_path)
         raise SystemExit(1)
 
-    logger.info("Found %s BAM files:", len(bam_files))
-    for bam_file in bam_files:
-        logger.info(f"  {bam_file.name} ({bam_file.stat().st_size / (1024**3):.2f} GB)")
+    logger.info("Found %s BAM files", len(bam_files))
 
     if dry_run:
         try:
@@ -73,8 +70,8 @@ def call(bam_path, output_dir, ncores, dry_run, **options):
             "bam_path": str(bam_file),
             "output_dir": str(Path(output_dir) / bam_file.stem),
             "barcode_file": "bulk",
-            # Each sample is one bulk pseudo-cell, so a sample never shards;
-            # the thread budget buys concurrency across samples.
+            # A bulk sample is one pseudo-cell and never shards, so the
+            # thread budget goes on running samples side by side instead.
             "ncores": 1,
             "min_reads": 0,
         }

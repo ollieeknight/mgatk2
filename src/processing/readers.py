@@ -6,7 +6,6 @@ Single-cell counting does not go through this module: see processing/pileup.py.
 import logging
 from pathlib import Path
 
-import numpy as np
 import pysam
 
 from core.config import PipelineConfig, SimpleRead
@@ -18,20 +17,22 @@ from processing.fragments import (
 
 logger = logging.getLogger(__name__)
 
+# Spellings of the mitochondrial contig across references.
 MITO_ALIASES = ("chrM", "MT", "M", "chrMT")
 
 
-def resolve_mito_contig(requested: str, references) -> str | None:
-    """The requested contig if present, else, for a known alias, the one present.
-
-    Only an alias falls back: a mistyped name must fail rather than silently
-    count chrM.
-    """
-    if requested in references:
+def resolve_mito_contig(available, requested: str, source) -> str:
+    """The requested contig, or another mitochondrial spelling when it is one itself."""
+    if requested in available:
         return requested
-    if requested not in MITO_ALIASES:
-        return None
-    return next((name for name in MITO_ALIASES if name in references), None)
+    if requested in MITO_ALIASES:
+        for name in MITO_ALIASES:
+            if name in available:
+                return name
+    raise InvalidInputError(
+        f"Contig {requested} is absent from {source}. Header contigs: "
+        f"{', '.join(list(available)[:10]) or 'none'}"
+    )
 
 
 class BAMReader:
@@ -70,32 +71,20 @@ class BAMReader:
         except Exception as e:
             raise InvalidInputError(f"Cannot open {self.bam_path}: {e}") from e
 
-        available = list(bam.references)
-        mito_name = resolve_mito_contig(self.config.mito_chr, available)
-        if mito_name is None:
-            bam.close()
-            raise InvalidInputError(
-                f"No mitochondrial contig in {self.bam_path}; header has: "
-                f"{', '.join(available[:10])}"
-            )
-        if self.config.mito_chr != mito_name:
-            logger.info(f"Using mitochondrial chromosome: {mito_name}")
-            self.config.mito_chr = mito_name
-        # Matrices are sized from the header, so any chrM build counts every base.
-        self.config.mito_length = bam.get_reference_length(mito_name)
+        with bam:
+            mito_chr = resolve_mito_contig(bam.references, self.config.mito_chr, self.bam_path)
+            if mito_chr != self.config.mito_chr:
+                logger.info("Using mitochondrial chromosome: %s", mito_chr)
+            self.config.mito_chr = mito_chr
+            self.config.mito_length = bam.get_reference_length(mito_chr)
 
-        if self.check_barcode_tag:
-            for read in bam.fetch(self.config.mito_chr):
-                if read.has_tag(self.config.barcode_tag):
-                    break
-            else:
-                bam.close()
+            if self.check_barcode_tag and not any(
+                read.has_tag(self.config.barcode_tag) for read in bam.fetch(mito_chr)
+            ):
                 raise InvalidInputError(
-                    f"No {self.config.mito_chr} read in {self.bam_path} carries barcode tag "
+                    f"No {mito_chr} read in {self.bam_path} carries barcode tag "
                     f"'{self.config.barcode_tag}'; is this a single-cell BAM?"
                 )
-
-        bam.close()
 
     def collect_bulk_reads(self, deduplication: str) -> tuple[list, dict]:
         """Collect a paired-analysis sample and return fragments plus structured QC."""
@@ -157,11 +146,10 @@ class BAMReader:
                     reads.append(
                         SimpleRead(
                             reference_start=read.reference_start,
-                            reference_end=read.reference_end or read.reference_start,
                             is_reverse=read.is_reverse,
                             mapping_quality=read.mapping_quality,
                             query_sequence=read.query_sequence.encode("ascii"),
-                            query_qualities=np.array(read.query_qualities, dtype=np.int16),
+                            query_qualities=bytes(read.query_qualities),
                             cigar=cigar,
                             is_proper_pair=read.is_proper_pair,
                             is_paired=read.is_paired,
@@ -169,8 +157,6 @@ class BAMReader:
                             query_name=read.query_name,
                             is_read1=read.is_read1,
                             is_read2=read.is_read2,
-                            is_qcfail=read.is_qcfail,
-                            is_duplicate=read.is_duplicate,
                         )
                     )
         except InvalidInputError:
