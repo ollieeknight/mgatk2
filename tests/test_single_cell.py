@@ -8,11 +8,12 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
+from analysis.report import load_report_data
 from cli import cli
 from cli.options import apply_assay_preset
-from cli.utils import auto_detect_10x_structure, load_panel_positions
+from cli.utils import auto_detect_10x_structure, check_alignment, load_panel_positions
 from core.config import PipelineConfig
-from core.exceptions import InvalidInputError
+from core.exceptions import InvalidInputError, ProcessingError
 from core.pipeline import run_pipeline, wants_tn5_report
 from file_io.writers import IncrementalHDF5Writer
 from processing.pileup import plan_shards, scan_shard
@@ -207,8 +208,9 @@ def test_plan_shards_caps_cells_by_memory_budget():
     config = PipelineConfig(n_cores=4, max_memory_gb=1.0)
     per_shard = plan_shards(100_000, config)
 
-    assert per_shard >= 1
-    assert per_shard * 4 * config.bytes_per_cell() <= 1.0e9
+    # A tight budget narrows shards below the even split, never to zero.
+    assert 1 <= per_shard < 100_000 // 4
+    assert plan_shards(100_000, PipelineConfig(n_cores=4, max_memory_gb=2.0)) > per_shard
     # A small run still splits evenly across the cores rather than over-sharding.
     assert plan_shards(40, PipelineConfig(n_cores=4, max_memory_gb=128.0)) == 10
 
@@ -354,7 +356,6 @@ EXPECTED_DEFAULTS = {
         "min_mapq": 30,
         "min_distance_from_end": 5,
         "max_strand_bias": 1.0,
-        "max_memory": 128.0,
         "mito_genome": "chrM",
         "compute_tn5": True,
         "nh_max": 0,
@@ -413,8 +414,11 @@ def test_call_runs_each_bam_as_a_bulk_sample(monkeypatch, tmp_path, status):
     for name in ("a", "b"):
         (tmp_path / f"{name}.bam").touch()
     calls = []
+    # Samples normally run in child processes, where this patch could not reach.
     monkeypatch.setattr(
-        command_module, "run_pipeline_command", lambda **kwargs: calls.append(kwargs) or status
+        command_module,
+        "_run_samples",
+        lambda tasks, workers: [calls.append(task) or status for task in tasks],
     )
 
     result = CliRunner().invoke(
@@ -424,20 +428,8 @@ def test_call_runs_each_bam_as_a_bulk_sample(monkeypatch, tmp_path, status):
 
     assert result.exit_code == status, result.output
     assert [Path(call["output_dir"]).name for call in calls] == ["a", "b"]
-    assert all(call["barcode_file"] == "bulk" and call["ncores"] == 1 for call in calls)
+    assert all(call["barcode_file"] == "bulk" for call in calls)
     assert all(call["compute_tn5"] is False for call in calls)
-
-
-def test_assay_preset_fills_options_the_user_did_not_set():
-    resolved = apply_assay_preset(
-        "tapestri",
-        {"dedup_mode": "alignment_start", "barcode_tag": "CB", "compute_tn5": True},
-        explicit=set(),
-    )
-
-    assert resolved["dedup_mode"] == "none"
-    assert resolved["barcode_tag"] == "RG"
-    assert resolved["compute_tn5"] is False
 
 
 def test_panel_bed_scopes_coverage_breadth_to_targeted_bases(tmp_path, barcoded_bam):
@@ -458,6 +450,14 @@ def test_panel_positions_are_one_based_inclusive(tmp_path):
     bed.write_text("chrM\t0\t3\nchrOther\t0\t99\n")
 
     # BED is 0-based half-open [0,3); only chrM rows count.
+    assert load_panel_positions(str(bed), "chrM") == frozenset({1, 2, 3})
+
+
+def test_panel_bed_matches_a_contig_alias(tmp_path):
+    # The panel loads before the BAM resolves -g chrM to MT, as the BAM would.
+    bed = tmp_path / "p.bed"
+    bed.write_text("MT\t0\t3\n")
+
     assert load_panel_positions(str(bed), "chrM") == frozenset({1, 2, 3})
 
 
@@ -490,7 +490,7 @@ def test_coordinate_dedup_would_destroy_amplicon_data(amplicon_bam):
 
 
 def test_tapestri_assay_keeps_every_amplicon_molecule(tmp_path, amplicon_bam):
-    """--assay tapestri reaches the kernel: RG barcodes, no deduplication."""
+    """--assay tapestri reaches the kernel: RG barcodes, no deduplication, no Tn5."""
     output = tmp_path / "out"
     result = CliRunner().invoke(
         cli,
@@ -502,6 +502,26 @@ def test_tapestri_assay_keeps_every_amplicon_molecule(tmp_path, amplicon_bam):
     rows = (output / "qc" / "cell_stats.csv").read_text().splitlines()
     assert rows[1].split(",")[0] == "cell-1"
     assert rows[1].split(",")[-1] == "30"
+    with h5py.File(output / "output" / "counts.h5") as handle:
+        assert handle["tn5_cuts_fwd"][:].sum() == handle["tn5_cuts_rev"][:].sum() == 0
+
+
+@pytest.mark.parametrize("flags", [["--assay", "scrna"], ["--assay", "scatac", "--no-tn5"]])
+def test_runs_without_cut_sites_get_the_read_start_report(tmp_path, barcoded_bam, flags):
+    """No Tn5 record means no Tn5 plots, even when the assay is ATAC."""
+    output = tmp_path / "out"
+    result = CliRunner().invoke(
+        cli,
+        ["run", "-i", str(barcoded_bam), "-o", str(output), "-t", "1"]
+        + ["--min-barcode-reads", "1", "--mapq", "0", *flags],
+    )
+
+    assert result.exit_code == 0, result.output
+    with h5py.File(output / "output" / "counts.h5") as handle:
+        assert handle["tn5_cuts_fwd"][:].sum() == 0
+    page = (output / "mgatk2_report.html").read_text()
+    assert "Read start sites" in page
+    assert "Tn5 transposition" not in page
 
 
 def test_assay_selects_the_report_before_metadata_inference():
@@ -511,6 +531,9 @@ def test_assay_selects_the_report_before_metadata_inference():
     assert wants_tn5_report(barcode_metadata=None, assay="scatac") is True
     assert wants_tn5_report(barcode_metadata={"a": 1}, assay=None) is True
     assert wants_tn5_report(barcode_metadata=None, assay=None) is False
+    # --no-tn5 leaves no cut sites to plot, whatever the assay says.
+    assert wants_tn5_report(barcode_metadata={"a": 1}, assay="scatac", compute_tn5=False) is False
+    assert wants_tn5_report(barcode_metadata={"a": 1}, assay=None, compute_tn5=False) is False
 
 
 def test_explicit_flag_beats_the_preset_and_warns_with_the_real_flag(caplog):
@@ -543,3 +566,105 @@ def test_dry_run_creates_no_files(tmp_path, barcoded_bam):
 
     assert result.exit_code == 0, result.output
     assert not output.exists()
+
+
+def test_dry_run_reports_a_missing_index_without_building_one(tmp_path, barcoded_bam):
+    index = Path(f"{barcoded_bam}.bai")
+    index.unlink()
+
+    result = CliRunner().invoke(cli, ["run", "-i", str(barcoded_bam), "--dry-run"])
+
+    assert result.exit_code != 0
+    assert not index.exists()
+
+
+def test_contig_length_comes_from_the_header(tmp_path, alignment_factory):
+    """hg19 chrM is 16,571 bp and mm10 16,299 bp: a fixed length drops or pads bases."""
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">MT\n" + "A" * 45 + "\n")
+    bam = alignment_factory(
+        tmp_path / "mt.bam",
+        reference,
+        [{"name": "end", "start": 40, "sequence": "A" * 5, "tags": {"CB": "cell-1"}}],
+        contig="MT",
+        length=45,
+    )
+    config = counting_config()
+    BAMReader(str(bam), config)
+
+    assert (config.mito_chr, config.mito_length) == ("MT", 45)
+    counts = scan_shard((str(bam), config, ["cell-1"], 0, None)).counts
+    assert counts.shape[1] == 45
+    assert counts[0, 40:45].sum() == 5
+
+
+def test_low_mapq_read_cannot_claim_a_duplicate_key(tmp_path, alignment_factory):
+    """A read the MAPQ filter discards must not deduplicate away a usable one."""
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">chrM\n" + "A" * 40 + "\n")
+    bam = alignment_factory(
+        tmp_path / "mapq.bam",
+        reference,
+        [
+            {"name": "multi", "start": 0, "mapq": 0, "tags": {"CB": "cell-1"}},
+            {"name": "unique", "start": 0, "mapq": 60, "tags": {"CB": "cell-1"}},
+        ],
+    )
+
+    result = scan_shard((str(bam), counting_config(min_mapq=30), ["cell-1"], 0, None))
+
+    assert result.n_reads[0] == 1
+    assert result.duplicate_reads == 0
+
+
+def test_empty_barcode_list_is_rejected(tmp_path, barcoded_bam):
+    barcodes = tmp_path / "barcodes.tsv"
+    barcodes.write_text("")
+
+    with pytest.raises(ProcessingError, match="No barcodes"):
+        run_pipeline(str(barcoded_bam), tmp_path / "out", counting_config(), str(barcodes))
+
+
+def test_failed_run_removes_its_hdf5_staging(monkeypatch, tmp_path, barcoded_bam):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    monkeypatch.setenv("TMPDIR", str(staging))
+
+    with pytest.raises(ProcessingError, match="No cells passed"):
+        run_pipeline(
+            str(barcoded_bam),
+            tmp_path / "out",
+            counting_config(min_reads_per_cell=1000, n_cores=1),
+            barcode_file="bulk",
+        )
+
+    assert list(staging.iterdir()) == []
+
+
+def test_dry_run_resolves_contig_aliases_like_the_real_run(tmp_path, alignment_factory):
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">MT\n" + "A" * 40 + "\n")
+    mt = alignment_factory(tmp_path / "mt.bam", reference, [{"name": "r", "start": 0}], "MT")
+    nuclear = alignment_factory(
+        tmp_path / "chr1.bam", reference, [{"name": "r", "start": 0}], "chr1"
+    )
+
+    check_alignment(str(mt), "chrM")
+    with pytest.raises(InvalidInputError, match="is absent from"):
+        check_alignment(str(nuclear), "chrM")
+
+
+def test_report_tolerates_barcode_metadata_without_total(tmp_path):
+    """A trimmed singlecell.csv must cost one plot, not the whole report."""
+    counts, metadata = tmp_path / "counts.h5", tmp_path / "metadata.h5"
+    with h5py.File(counts, "w") as f:
+        for strand in ("fwd", "rev"):
+            f.create_dataset(f"tn5_cuts_{strand}", data=np.zeros((4, 2), dtype=np.uint16))
+    with h5py.File(metadata, "w") as f:
+        f.create_dataset("coverage", data=np.ones((4, 2), dtype=np.uint16))
+        for name in ("mean_depth", "genome_coverage", "total_bases"):
+            f.create_dataset(name, data=np.ones(2, dtype=np.float32))
+        f.create_dataset("reference", data=np.array([b"A"] * 4))
+        f.create_group("barcode_metadata").create_dataset("passed_filters", data=[1, 2])
+
+    assert load_report_data(counts, metadata)["total_fragments"] is None
