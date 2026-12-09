@@ -18,6 +18,21 @@ from processing.fragments import (
 
 logger = logging.getLogger(__name__)
 
+MITO_ALIASES = ("chrM", "MT", "M", "chrMT")
+
+
+def resolve_mito_contig(requested: str, references) -> str | None:
+    """The requested contig if present, else, for a known alias, the one present.
+
+    Only an alias falls back: a mistyped name must fail rather than silently
+    count chrM.
+    """
+    if requested in references:
+        return requested
+    if requested not in MITO_ALIASES:
+        return None
+    return next((name for name in MITO_ALIASES if name in references), None)
+
 
 class BAMReader:
     """Validates a BAM/CRAM and collects reads for the paired/bulk fragment path."""
@@ -56,19 +71,18 @@ class BAMReader:
             raise InvalidInputError(f"Cannot open {self.bam_path}: {e}") from e
 
         available = list(bam.references)
-        # Requested name wins; the aliases are only a fallback.
-        for mito_name in [self.config.mito_chr, "chrM", "MT", "M", "chrMT"]:
-            if mito_name in available:
-                if self.config.mito_chr != mito_name:
-                    logger.info(f"Using mitochondrial chromosome: {mito_name}")
-                    self.config.mito_chr = mito_name
-                break
-        else:
+        mito_name = resolve_mito_contig(self.config.mito_chr, available)
+        if mito_name is None:
             bam.close()
             raise InvalidInputError(
                 f"No mitochondrial contig in {self.bam_path}; header has: "
                 f"{', '.join(available[:10])}"
             )
+        if self.config.mito_chr != mito_name:
+            logger.info(f"Using mitochondrial chromosome: {mito_name}")
+            self.config.mito_chr = mito_name
+        # Matrices are sized from the header, so any chrM build counts every base.
+        self.config.mito_length = bam.get_reference_length(mito_name)
 
         if self.check_barcode_tag:
             for read in bam.fetch(self.config.mito_chr):
