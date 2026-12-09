@@ -486,7 +486,7 @@ Other current limitations:
 | `.mt_qc.json` | removed; the same JSON is the `##mgatk2_qc=` header line |
 | `.paired.log` | removed; it restated the run summary printed to stdout |
 
-### Output changes after v1.4.0
+### Output changes in v1.5.0
 
 These change counts or calls on the same input. Rerun rather than mix outputs.
 
