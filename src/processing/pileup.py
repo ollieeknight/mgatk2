@@ -149,16 +149,6 @@ class _Shard:
                     if nm is not None and nm > nm_max:
                         continue
 
-                if dedup:
-                    key = (read.reference_start << 1) | int(read.is_reverse)
-                    if use_fragment_length:
-                        key |= abs(read.template_length or 0) << 20
-                    cell_seen = seen[cell]
-                    if key in cell_seen:
-                        duplicates += 1
-                        continue
-                    cell_seen.add(key)
-
                 if read.mapping_quality < min_mapq:
                     continue
 
@@ -168,6 +158,18 @@ class _Shard:
                 cigar = read.cigartuples
                 if not sequence or not cigar:
                     continue
+
+                # After the MAPQ and sequence filters, so a read that would be
+                # discarded anyway cannot claim the key of a usable duplicate.
+                if dedup:
+                    key = (read.reference_start << 1) | int(read.is_reverse)
+                    if use_fragment_length:
+                        key |= abs(read.template_length or 0) << 20
+                    cell_seen = seen[cell]
+                    if key in cell_seen:
+                        duplicates += 1
+                        continue
+                    cell_seen.add(key)
 
                 # Counted only once the read is certain to contribute bases, so
                 # this stays equal to the Tn5 cut total.
@@ -262,11 +264,14 @@ class _Shard:
         if max_bias >= 1.0:
             return  # a ratio can never exceed 1.0, so the filter is a no-op
 
-        # Same metric `paired` applies: |forward - reverse| / total.
-        totals = self.counts.sum(axis=3, keepdims=True)
-        imbalance = np.abs(np.diff(self.counts.astype(np.int64), axis=3))
-        biased = (imbalance > max_bias * totals) & (totals > 0)
-        self.counts[np.broadcast_to(biased, self.counts.shape)] = 0
+        # Same metric `paired` applies: |forward - reverse| / total. One cell at
+        # a time, so the temporaries stay outside the shard memory budget.
+        for cell_counts in self.counts:
+            forward = cell_counts[..., 0]
+            reverse = cell_counts[..., 1]
+            totals = forward + reverse
+            imbalance = np.maximum(forward, reverse) - np.minimum(forward, reverse)
+            cell_counts[(imbalance > max_bias * totals) & (totals > 0)] = 0
 
     def _summarise(self, total_reads: int, duplicates: int) -> ShardResult:
         length = self.config.mito_length
