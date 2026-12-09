@@ -1,5 +1,5 @@
 # Analysis helpers for mgatk2 HDF5 output.
-# Rewritten for memory mode: arrays are fully loaded into sparse matrices.
+# Every matrix is loaded into memory as a sparse cells x positions matrix.
 
 library(hdf5r)
 library(Matrix)
@@ -33,16 +33,18 @@ read_mgatk_hdf5 <- function(mgatk_output_dir) {
     }
   }
   
+  # Per-cell vectors are named by barcode, so they can be indexed by it.
+  per_cell <- function(name) setNames(meta[[name]][], barcodes)
   res <- list(
     mats = mats,
     barcodes = barcodes,
     positions = positions,
     refallele = meta[["reference"]][],
-    mean_depth = meta[["mean_depth"]][],
-    median_depth = meta[["median_depth"]][],
-    max_depth = meta[["max_depth"]][],
-    genome_coverage = meta[["genome_coverage"]][],
-    total_bases = meta[["total_bases"]][],
+    mean_depth = per_cell("mean_depth"),
+    median_depth = per_cell("median_depth"),
+    max_depth = per_cell("max_depth"),
+    genome_coverage = per_cell("genome_coverage"),
+    total_bases = per_cell("total_bases"),
     barcode_metadata = barcode_metadata
   )
   
@@ -118,7 +120,7 @@ calculate_cell_coverage_stats <- function(mgatk_data, deep = FALSE) {
   )
   if (deep) {
     cov <- as.matrix(mgatk_data$mats$coverage)
-    stats$coverage_cv <- rowVars(cov) / rowMeans(cov)
+    stats$coverage_cv <- sqrt(rowVars(cov)) / rowMeans(cov)
     stats$positions_10x <- rowSums(cov >= 10)
     stats$positions_50x <- rowSums(cov >= 50)
   }
@@ -154,6 +156,8 @@ recompute_reference_alleles <- function(mgatk_data) {
   # Find max base for each position
   max_idx <- max.col(base_mat, ties.method = "first")
   new_ref <- bases[max_idx]
+  # Matches the pipeline: a position no retained cell covers has no reference.
+  new_ref[rowSums(base_mat) == 0] <- "N"
   
   n_changed <- sum(old_ref != new_ref)
   message("Updated ", n_changed, " reference alleles")
@@ -177,7 +181,7 @@ calculate_strand_coverage_stats <- function(mgatk_data) {
     mean_fwd_coverage = fwd / n_cells,
     mean_rev_coverage = rev / n_cells,
     total_coverage = total / n_cells,
-    strand_balance = (fwd / n_cells) / pmax(total / n_cells, 1),
+    strand_balance = fwd / pmax(total, 1),
     strand_imbalance = abs((fwd - rev) / n_cells)
   )
 }
