@@ -27,7 +27,7 @@ installed interface. No move without deliberate package migration.
 
 ```bash
 make setup   # once, creates .venv
-make         # format, lint, pytest, end-to-end fixture runs
+make         # format, lint, ty, pytest, end-to-end fixture runs
 ```
 
 No commit generated outputs; `make` write them under `.test-work/`.
