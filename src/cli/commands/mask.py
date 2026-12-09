@@ -1,6 +1,7 @@
 """Hard-mask a reference FASTA with the bundled nuclear NUMT blacklists."""
 
 import logging
+import traceback
 from pathlib import Path
 
 import click
@@ -90,7 +91,5 @@ def hardmask_fasta(input_fasta, output_fasta, genome, verbose):
     except Exception as e:
         logger.error("Unexpected error: %s", e)
         if verbose:
-            import traceback
-
             traceback.print_exc()
         raise SystemExit(1) from e
