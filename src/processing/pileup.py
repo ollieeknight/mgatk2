@@ -36,6 +36,35 @@ CIGAR_REF_ONLY = (2, 3)
 CIGAR_QUERY_ONLY = (1, 4)
 
 
+def aligned_query_bounds(cigar: list[tuple[int, int]], read_length: int) -> tuple[int, int]:
+    """Query span [start, end) excluding leading/trailing soft clips."""
+    left = 0
+    for op, length in cigar:
+        if op == 5:
+            continue
+        if op == 4:
+            left = length
+        break
+    right = 0
+    for op, length in reversed(cigar):
+        if op == 5:
+            continue
+        if op == 4:
+            right = length
+        break
+    return left, read_length - right
+
+
+def is_chimeric_mate(read) -> bool:
+    """True when a paired read's mate maps to a different contig (e.g. nuclear NUMT)."""
+    return (
+        read.is_paired
+        and not read.mate_is_unmapped
+        and read.next_reference_id >= 0
+        and read.next_reference_id != read.reference_id
+    )
+
+
 @dataclass
 class ShardResult:
     """Finished counts for one contiguous block of barcodes."""

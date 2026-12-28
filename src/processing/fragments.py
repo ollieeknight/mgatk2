@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from core.config import SimpleRead
-from processing.pileup import BASE_LUT
+from processing.pileup import BASE_LUT, aligned_query_bounds
 
 
 @dataclass
@@ -95,7 +95,8 @@ def fragment_observations(
     Returns parallel arrays (position, allele, strand, base_quality,
     mapping_quality, distance, orientation) plus overlap counts. Where mates
     overlap and agree, the higher-MAPQ observation of the best base quality
-    is kept. Where they disagree, the higher-quality base wins, and a quality
+    is kept. Where they disagree, the higher-quality base wins with quality
+    downgraded to Q_high - Q_low (dropped if below min_baseq), and a quality
     tie masks the position. Remaining ties fall to a per-fragment strand coin.
     Indels are deliberately not represented.
     """
@@ -129,22 +130,29 @@ def fragment_observations(
     ref_pos = np.repeat(block_ref, block_length) + offset
 
     read_length = np.array([len(read.query_sequence) for read in reads], dtype=np.int64)
+    bounds = [aligned_query_bounds(read.cigar, len(read.query_sequence)) for read in reads]
+    aligned_start = np.array([b[0] for b in bounds], dtype=np.int64)
+    aligned_end = np.array([b[1] for b in bounds], dtype=np.int64)
     read_start = np.cumsum(read_length) - read_length
     sequence = np.frombuffer(b"".join(read.query_sequence for read in reads), dtype=np.uint8)
     qualities = np.frombuffer(b"".join(read.query_qualities for read in reads), dtype=np.uint8)
 
-    length_of = read_length[read_of]
-    usable = (query_pos >= min_distance_from_end) & (query_pos < length_of - min_distance_from_end)
+    start_of = aligned_start[read_of]
+    end_of = aligned_end[read_of]
+    usable = (query_pos >= start_of + min_distance_from_end) & (
+        query_pos < end_of - min_distance_from_end
+    )
     index = read_start[read_of] + np.where(usable, query_pos, 0)
     allele = BASE_LUT[sequence[index]].astype(np.int64)
     base_quality = qualities[index].astype(np.int64)
     usable &= (base_quality >= min_baseq) & (allele < 4)
 
     read_of, query_pos, ref_pos = read_of[usable], query_pos[usable], ref_pos[usable]
-    allele, base_quality, length_of = allele[usable], base_quality[usable], length_of[usable]
+    allele, base_quality = allele[usable], base_quality[usable]
+    start_of, end_of = start_of[usable], end_of[usable]
     is_reverse = np.array([read.is_reverse for read in reads], dtype=np.int64)[read_of]
     mapping_quality = np.array([read.mapping_quality for read in reads], dtype=np.int64)[read_of]
-    distance = np.minimum(query_pos, length_of - 1 - query_pos)
+    distance = np.minimum(query_pos - start_of, end_of - 1 - query_pos)
 
     # One group per (fragment, position); a stable sort keeps read order within it.
     key = fragment_of[read_of] * (int(ref_pos.max(initial=0)) + 1) + ref_pos
@@ -157,11 +165,14 @@ def fragment_observations(
     if not len(key):
         starts = size = group = np.zeros(0, dtype=np.int64)
     sorted_allele, sorted_quality = allele[order], base_quality[order]
-    best = sorted_quality == _reduce(np.maximum, sorted_quality, starts)[group]
+    max_q = _reduce(np.maximum, sorted_quality, starts)
+    best = sorted_quality == max_q[group]
     agree = _reduce(np.minimum, sorted_allele, starts) == _reduce(np.maximum, sorted_allele, starts)
     best_low = _reduce(np.minimum, np.where(best, sorted_allele, 4), starts)
     best_high = _reduce(np.maximum, np.where(best, sorted_allele, -1), starts)
-    keep = agree | (best_low == best_high)
+    runner_up_q = _reduce(np.maximum, np.where(~best, sorted_quality, 0), starts)
+    adjusted_q = max_q - runner_up_q
+    keep = (agree | (best_low == best_high)) & (agree | (adjusted_q >= min_baseq))
 
     # Equal-quality mates tie constantly with binned qualities. Always keeping
     # one strand would turn every overlap into strand bias, so a coin seeded by
@@ -185,6 +196,7 @@ def fragment_observations(
         )
     )
     chosen = order[ranked[starts]][keep]
+    chosen_quality = np.where(agree[keep], base_quality[chosen], adjusted_q[keep])
 
     overlapping = size > 1
     stats = {
@@ -196,7 +208,7 @@ def fragment_observations(
         "position": ref_pos[chosen],
         "allele": allele[chosen],
         "strand": is_reverse[chosen],
-        "base_quality": base_quality[chosen],
+        "base_quality": chosen_quality,
         "mapping_quality": mapping_quality[chosen],
         "distance": distance[chosen],
         "orientation": orientation[read_of[chosen]],
