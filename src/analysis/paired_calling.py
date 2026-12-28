@@ -24,6 +24,14 @@ MIN_ERROR_RATE = 1e-6
 # them are run at every observed allele across the genome.
 ARTEFACT_P = 0.001
 
+# Minimum tumour alternate count before the raw strand-imbalance ratio fires
+# independently of strand_p (at n=3, 3:0 occurs 25% of the time by chance).
+MIN_STRAND_RATIO_COUNT = 6
+
+# Power threshold for ruling out a germline NuMT when normal_ac == 0:
+# P(0 reads in normal | AF = tumor_af) < 0.05 means normal depth was sufficient.
+NUMT_NORMAL_ABSENCE_ALPHA = 0.05
+
 
 def _fisher_p(table: list[list[int]]) -> float:
     """Two-sided Fisher exact p-value; 1 when undefined."""
@@ -147,7 +155,7 @@ def construct_candidates(
     error_rates: dict[str, float],
 ) -> list[dict]:
     """Create one row for every observed non-reference SNV allele."""
-    candidates = []
+    candidates: list[dict] = []
     tumor_depths = tumor.depth()
     normal_depths = normal.depth()
 
@@ -160,7 +168,7 @@ def construct_candidates(
             normal_alt_fwd, normal_alt_rev = _pair(normal.counts, index, alternate_allele)
             tumor_alt = tumor_alt_fwd + tumor_alt_rev
             normal_alt = normal_alt_fwd + normal_alt_rev
-            if tumor_alt == normal_alt == 0:
+            if tumor_alt == 0:
                 continue
 
             tumor_ref_fwd, tumor_ref_rev = _pair(tumor.counts, index, reference_allele)
@@ -245,11 +253,28 @@ def construct_candidates(
         for row, value in zip(candidates, values.tolist(), strict=True):
             row[name] = value
 
-    q_values = benjamini_hochberg([float(row["enrich_p"]) for row in candidates])
+    # Run BH only over callable candidates with enough tumour support so
+    # uncallable or 1-read noise sites do not inflate the multiple-testing m.
+    length = len(reference)
+    testable = [
+        i
+        for i, row in enumerate(candidates)
+        if row["tumor_dp"] >= config.min_tumor_depth
+        and row["normal_dp"] >= config.min_normal_depth
+        and row["tumor_ac"] >= config.min_alt_observations
+        and row["pos"] not in blacklist
+        and not unresolved_edge(row["pos"], length, config)
+    ]
+    q_values = [1.0] * len(candidates)
+    if testable:
+        adjusted = benjamini_hochberg([float(candidates[i]["enrich_p"]) for i in testable])
+        for i, q_value in zip(testable, adjusted, strict=True):
+            q_values[i] = q_value
+
     for row, q_value in zip(candidates, q_values, strict=True):
         row["enrich_q"] = q_value
         row["qual"] = round(phred(q_value), 2)
-        row["filter"] = ";".join(_filters(row, config, blacklist, len(reference))) or "PASS"
+        row["filter"] = ";".join(_filters(row, config, blacklist, length)) or "PASS"
     return candidates
 
 
@@ -270,9 +295,9 @@ def _filters(row: dict, config: PairedConfig, blacklist: set[int], length: int) 
         filters.append("BLACKLIST")
     if unresolved_edge(row["pos"], length, config):
         filters.append("CIRCULAR_EDGE_UNRESOLVED")
-    if (
-        row["strand_p"] < ARTEFACT_P
-        or _strand_bias(row["tumor_alt_fwd"], row["tumor_alt_rev"]) > config.max_strand_bias
+    if row["strand_p"] < ARTEFACT_P or (
+        row["tumor_ac"] >= MIN_STRAND_RATIO_COUNT
+        and _strand_bias(row["tumor_alt_fwd"], row["tumor_alt_rev"]) > config.max_strand_bias
     ):
         filters.append("STRAND_BIAS")
     if row["orient_p"] < ARTEFACT_P:
@@ -287,12 +312,16 @@ def _filters(row: dict, config: PairedConfig, blacklist: set[int], length: int) 
     for name, flag in (("rsbq", "BASE_QUAL"), ("rsmq", "MAP_QUAL"), ("rspos", "POSITION")):
         if row[name] < 0 and row[f"{name}_p"] < ARTEFACT_P:
             filters.append(flag)
-    # A NuMT carried at one autosomal copy contributes roughly the autosomal
-    # median depth of reads, so alternate support at or below that is not
-    # separable from nuclear leakage.
+    # A germline NuMT contributes ~autosomal depth in both samples. Flag when
+    # tumour alt support is within autosomal depth and either normal carries
+    # the allele or normal depth is too shallow to rule it out (P(0) >= 0.05).
     if (
         config.autosomal_median_depth is not None
         and row["tumor_ac"] <= config.autosomal_median_depth
+        and (
+            row["normal_ac"] > 0
+            or (1.0 - row["tumor_af"]) ** row["normal_dp"] >= NUMT_NORMAL_ABSENCE_ALPHA
+        )
     ):
         filters.append("POSSIBLE_NUMT")
     return filters

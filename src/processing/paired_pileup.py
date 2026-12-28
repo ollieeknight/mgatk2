@@ -99,21 +99,25 @@ def collect_sample_evidence(
 
 
 def estimate_error_rates(
-    normal: QualityHistograms, reference: str, max_real_allele_fraction: float
+    sample: QualityHistograms,
+    reference: str,
+    max_real_allele_fraction: float,
+    min_real_allele_count: int = 2,
 ) -> dict[str, float]:
-    """Per-substitution sequencing error rate, learned from the normal sample.
+    """Per-substitution sequencing error rate learned from one sample.
 
-    A plain tumour-versus-normal Fisher test assumes both samples share an
-    error rate, so unequal depth alone can look significant. Estimating the
-    rate for each REF>ALT substitution gives the caller an absolute noise floor
-    to test against as well.
+    Sites are excluded as plausible real alleles only when they exceed both
+    max_real_allele_fraction and min_real_allele_count, so shallow depth
+    (< 1 / max_real_allele_fraction) does not exclude single error reads and
+    collapse the estimate to MIN_ERROR_RATE.
     """
-    per_allele = normal.allele_counts()
+    per_allele = sample.allele_counts()
     depth = per_allele.sum(axis=1)
     reference_index = np.array([BASE_INDEX.get(base, -1) for base in reference], dtype=np.int64)
     with np.errstate(invalid="ignore", divide="ignore"):
         fraction = np.where(depth[:, None] > 0, per_allele / depth[:, None], 0.0)
 
+    min_count = max(2, min_real_allele_count)
     usable = (depth > 0) & (reference_index >= 0)
     rates = {}
     for reference_base, reference_position in BASE_INDEX.items():
@@ -121,11 +125,10 @@ def estimate_error_rates(
         for alternate_base, alternate_position in BASE_INDEX.items():
             if alternate_base == reference_base:
                 continue
-            # Exclude sites carrying a plausible real allele, or the estimate
-            # absorbs the very heteroplasmy it is meant to distinguish.
-            noise_only = at_reference & (
-                fraction[:, alternate_position] <= max_real_allele_fraction
+            real_allele = (fraction[:, alternate_position] > max_real_allele_fraction) & (
+                per_allele[:, alternate_position] >= min_count
             )
+            noise_only = at_reference & ~real_allele
             observed = int(per_allele[noise_only, alternate_position].sum())
             total = int(depth[noise_only].sum())
             rates[f"{reference_base}>{alternate_base}"] = max(
@@ -183,7 +186,21 @@ def run_paired_pipeline(config: PairedConfig) -> PairedResult:
     tumor, tumor_stats = collect_sample_evidence(config.tumor, config, len(reference))
     normal, normal_stats = collect_sample_evidence(config.normal, config, len(reference))
     callable_ = callable_mask(reference, tumor, normal, config, blacklist)
-    error_rates = estimate_error_rates(normal, reference, config.max_normal_af)
+    normal_error_rates = estimate_error_rates(
+        normal, reference, config.max_normal_af, config.min_alt_observations
+    )
+    # Also learn background noise from the tumour so sample-specific damage
+    # (e.g. FFPE tumour vs fresh normal) raises the noise floor rather than
+    # passing against a clean normal rate.
+    tumor_error_rates = estimate_error_rates(
+        tumor,
+        reference,
+        max(config.min_tumor_af, config.max_normal_af),
+        config.min_alt_observations,
+    )
+    error_rates = {
+        sub: max(normal_error_rates[sub], tumor_error_rates[sub]) for sub in normal_error_rates
+    }
     candidates = construct_candidates(
         chromosome, reference, tumor, normal, config, blacklist, error_rates
     )
@@ -196,14 +213,12 @@ def run_paired_pipeline(config: PairedConfig) -> PairedResult:
             "normal": {
                 "path": str(Path(config.normal).resolve()),
                 "type": Path(config.normal).suffix.lower().lstrip("."),
-                "declared_upstream_consensus": config.input_is_consensus,
                 "statistics": normal_stats,
                 **_depth_summary(normal),
             },
             "tumor": {
                 "path": str(Path(config.tumor).resolve()),
                 "type": Path(config.tumor).suffix.lower().lstrip("."),
-                "declared_upstream_consensus": config.input_is_consensus,
                 "statistics": tumor_stats,
                 **_depth_summary(tumor),
             },

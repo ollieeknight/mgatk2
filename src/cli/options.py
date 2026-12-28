@@ -170,11 +170,6 @@ paired_options = _apply(
                 "CIRCULAR_EDGE_UNRESOLVED and exclude from callable territory"
             ),
         ),
-        click.option(
-            "--input-is-consensus",
-            is_flag=True,
-            help="Declare upstream UMI-consensus inputs (requires --deduplication none)",
-        ),
         click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging"),
         click.option(
             "--dry-run",

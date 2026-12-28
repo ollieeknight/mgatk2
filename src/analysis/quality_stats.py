@@ -94,5 +94,7 @@ def rank_sum(alternate: np.ndarray, reference: np.ndarray) -> tuple[float, float
     if variance <= 0:
         return 0.0, 1.0
 
-    z_score = (u_statistic - expected) / np.sqrt(variance)
+    diff = u_statistic - expected
+    corrected = np.sign(diff) * max(0.0, abs(diff) - 0.5)
+    z_score = corrected / np.sqrt(variance)
     return float(z_score), float(2 * norm.sf(abs(z_score)))
