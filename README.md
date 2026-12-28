@@ -531,6 +531,24 @@ and the callable BED are unchanged.
 | `.mt_qc.json` | removed; the same JSON is the `##mgatk2_qc=` header line |
 | `.paired.log` | removed; it restated the run summary printed to stdout |
 
+### Output changes in v1.7.0
+
+These change counts, coordinates, or calls on the same input. Rerun rather than
+mix outputs with v1.6.0.
+
+| Change | Effect |
+|---|---|
+| `paired`: error rate learned as `max(normal, tumor)` background, requiring both `af > max_af` and `ac >= max(2, --min-alt-observations)` to exclude real alleles | Shallow normals (`< 100×`) no longer collapse `ERR` to `1e-6`, and FFPE-style tumour damage raises the noise floor |
+| `paired`: normal-only (`tumor_ac == 0`) rows dropped; BH `EQ` runs over callable sites with `tumor_ac >= --min-alt-observations`; VCF `GT` reflects observed counts (`0/0`, `0/1`, `1/1`) | Removes `p = 1` noise from BH multiple testing and fixes inverted/hardcoded `GT` |
+| `paired`: `POSSIBLE_NUMT` requires `normal_ac > 0` or `(1 - tumor_af)^normal_dp >= 0.05`; `STRAND_BIAS` ratio gated at `tumor_ac >= 6` | Clean somatic variants with deep normal coverage are no longer flagged as germline NuMTs; 3-read variants are no longer rejected by 25% binomial strand noise |
+| `paired`: `--input-is-consensus` removed (`declared_upstream_consensus` dropped from `##mgatk2_qc`) | Removed inert flag; pass `--deduplication none` directly |
+| Shared: inter-chromosomal chimeric mates (`next_reference_id != reference_id`) and `is_qcfail` filtered; `--min-distance-from-end` measures from aligned ends (soft-clip aware); overlapping mate disagreements downgrade quality to `Q_high - Q_low` | Removes nuclear NUMT chimeras, trims bases adjacent to soft clips, and prevents disagreed mate pairs from passing at full base quality |
+| Single-cell: coordinate dedup uses unclipped 5' coordinates (`reference_end + right_clip` on reverse); `--umi-tag` configurable (default `UB`), PE UMI collapses on template strand, warns if absent | Fixes reverse-strand/soft-clipped dedup and paired-end UMI double-counting |
+| Single-cell: Tn5 cut sites shifted `+4` (fwd) / `-5` (rev); HTML report reverse-complements rev-strand dinucleotides and plots exact `n_reads`; `metadata.h5` stores `total_bases` and `n_reads` as `int64` | True Tn5 homodimer center and motif context; exact read counts and no `float32` truncation |
+| Single-cell: `--max-strand-bias` gated at `>= 6` observations; `uint16` saturation warns | Low-depth single-cell bases are no longer zeroed; saturated positions are reported |
+| R helpers: `identify_variants` relaxes `n_cells_conf_detected` to `alt >= 2` when `min_strand_cor < 0` and computes `stabilise_variance = FALSE` over covered cells only; `rbind_mgatk_data` refreshes `refallele` | Fixes stranded scRNA-seq filtering, dropout variance inflation, and multi-run consensus |
+| `hardmask-fasta`: `--blacklist` / `-b` accepts custom nuclear NUMT BEDs (e.g. T2T-CHM13) | Supports assemblies beyond the four bundled builds |
+
 ### Output changes in v1.6.0
 
 These change counts or calls on the same input. Rerun rather than mix outputs.
