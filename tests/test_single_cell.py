@@ -363,7 +363,6 @@ EXPECTED_DEFAULTS = {
         "mito_chr": "chrM",
         "autosomal_median_depth": None,
         "custom_blacklist": None,
-        "input_is_consensus": False,
     },
 }
 

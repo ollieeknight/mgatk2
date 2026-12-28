@@ -87,8 +87,8 @@ def test_agreeing_mates_count_once():
     assert stats["overlap_agreements"] == 4
 
 
-def test_overlap_disagreements_use_quality_or_are_masked():
-    def disagreeing(quality_a, quality_c):
+def test_overlap_disagreements_downgrade_quality_or_mask():
+    def disagreeing(quality_a, quality_c, min_baseq=0):
         fragment = Fragment(
             "pair",
             [
@@ -96,14 +96,20 @@ def test_overlap_disagreements_use_quality_or_are_masked():
                 _read("pair", "C", quality_c, start=0, reverse=True, is_paired=True),
             ],
         )
-        return fragment_observations([fragment], 0, 0)
+        return fragment_observations([fragment], min_baseq, 0)
 
     observations, stats = disagreeing(30, 20)
     assert observations["allele"].tolist() == [A]
+    assert observations["base_quality"].tolist() == [10]
     assert stats["overlap_disagreements"] == 1
+
+    # Q30 vs Q20 downgrades to Q10, which fails min_baseq=20.
+    observations, _ = disagreeing(30, 20, min_baseq=20)
+    assert observations["position"].size == 0
 
     observations, _ = disagreeing(20, 30)
     assert observations["allele"].tolist() == [C]
+    assert observations["base_quality"].tolist() == [10]
 
     observations, _ = disagreeing(30, 30)
     assert observations["position"].size == 0
@@ -114,10 +120,11 @@ def test_end_trimming_and_insertions_keep_register():
     read.cigar = [(4, 2), (0, 3), (1, 2), (0, 3)]  # soft clip, match, insertion, match
     observations, _ = fragment_observations([Fragment("solo", [read])], 0, 1)
 
-    # Query 0-1 clipped, 9 trimmed as a read end; the insertion (5-6) advances
-    # the query without consuming the reference.
-    assert observations["position"].tolist() == [100, 101, 102, 103, 104]
-    assert observations["distance"].tolist() == [2, 3, 4, 2, 1]
+    # Query 0-1 soft-clipped so aligned span is [2, 10); min_dist=1 trims
+    # aligned ends (query 2 -> ref 100 and query 9 -> ref 105). The insertion
+    # (5-6) advances the query without consuming the reference.
+    assert observations["position"].tolist() == [101, 102, 103, 104]
+    assert observations["distance"].tolist() == [1, 2, 2, 1]
 
 
 def test_tied_mates_do_not_favour_one_strand():

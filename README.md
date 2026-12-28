@@ -258,7 +258,6 @@ used no panel.
     --custom-blacklist FILE      BED of chrM positions to flag BLACKLIST
     --autosomal-median-depth FLOAT   Enables the POSSIBLE_NUMT filter
     --circular-edge-bases INT    Linear-reference edge width to flag [default: 500]
-    --input-is-consensus         Declare UMI-consensus input (needs --deduplication none)
 ```
 
 ### `mgatk2 hardmask-fasta`
@@ -349,7 +348,7 @@ same test. The output keeps somatic conventions so it slots into existing tools,
 which is also why column names and VCF fields use American spelling (`tumor_af`,
 `normal_dp`) while the prose stays British.
 
-For UMI-consensus input, declare it and do not deduplicate a second time:
+For UMI-consensus or already-deduplicated input, skip coordinate deduplication:
 
 ```bash
 mgatk2 paired \
@@ -358,15 +357,16 @@ mgatk2 paired \
   --reference GRCh38.fa \
   --output results \
   --sample-name pair \
-  --deduplication none \
-  --input-is-consensus
+  --deduplication none
 ```
 
 The FASTA defines `REF`; observed major alleles never replace it. Overlapping
-mates contribute at most one observation per position, with higher base quality
-resolving a disagreement and equal-quality disagreements masked. Missing-quality,
-duplicate, QC-failed, unmapped, secondary, and supplementary reads are excluded
-and counted in QC.
+mates contribute at most one observation per position: higher base quality
+resolves a disagreement with quality downgraded to `Q_high - Q_low` (dropped if
+below `--quality`), and equal-quality disagreements are masked. End-trimming
+(`--min-distance-from-end`) measures from aligned ends (ignoring soft clips).
+Missing-quality, duplicate, QC-failed, unmapped, secondary, supplementary, and
+inter-chromosomal chimeric-mate reads are excluded and counted in QC.
 
 ### Outputs
 
@@ -421,12 +421,13 @@ bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%QUAL\t%FILTER[\t%DP\t%AD\t%AF]\n' 
 Two independent questions must both be answered before a variant passes:
 
 1. **Is the tumour enriched over the normal?** A one-sided Fisher exact test,
-   Benjamini-Hochberg adjusted across every observed allele (`EP`, `EQ`).
+   Benjamini-Hochberg adjusted across testable (callable, `tumor_ac >=
+   --min-alt-observations`) alleles (`EP`, `EQ`).
 2. **Is the tumour alternate above sequencing noise?** A per-substitution error
-   rate is learned from the normal, excluding any site whose normal allele
-   fraction exceeds `--max-normal-af` because that is a plausible real allele,
-   and the tumour alternate count is tested against it with a binomial (`ERR`,
-   `SEQP`).
+   rate is learned as the maximum of the normal and tumour background rates
+   (excluding sites exceeding both `--max-normal-af` and `--min-alt-observations`
+   so shallow depth does not collapse the estimate), and the tumour alternate
+   count is tested against it with a binomial (`ERR`, `SEQP`).
 
 Both are needed. A Fisher test alone assumes the two samples share an error
 rate, so a difference in depth can look significant on its own.
@@ -441,12 +442,12 @@ rate, so a difference in depth can look significant on its own.
 | `HIGH_NORMAL_AF` | Normal AF above `--max-normal-af` | `normal_artifact`, `germline` |
 | `WEAK_EVIDENCE` | Alternate support consistent with `ERR` | `weak_evidence` |
 | `NOT_SIGNIFICANT` | Enrichment `EQ` above 0.05 | — |
-| `STRAND_BIAS` | `SP` below 0.001, or strand skew above `--max-strand-bias` | `strand_bias` |
+| `STRAND_BIAS` | `SP` below 0.001, or (at `tumor_ac >= 6`) strand skew above `--max-strand-bias` | `strand_bias` |
 | `ORIENTATION_BIAS` | `OP` below 0.001 | `orientation` |
 | `BASE_QUAL` / `MAP_QUAL` / `POSITION` | Alternate observations systematically worse than reference on `RSBQ` / `RSMQ` / `RSPOS` | `base_qual`, `map_qual`, `position` |
 | `BLACKLIST` | Position in `--custom-blacklist` | — |
 | `CIRCULAR_EDGE_UNRESOLVED` | Within `--circular-edge-bases` of a linear reference edge | — |
-| `POSSIBLE_NUMT` | Alternate support within `--autosomal-median-depth` | — |
+| `POSSIBLE_NUMT` | `tumor_ac <= --autosomal-median-depth` and normal carries alt or lacks depth to rule out a germline NuMT (`(1 - tumor_af)^normal_dp >= 0.05`) | — |
 
 The three rank-sum filters fire on a negative z-score only. A positive skew means
 the alternate observations are *better* than the reference ones, which is not

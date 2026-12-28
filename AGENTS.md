@@ -121,10 +121,23 @@ in `processing/` or `file_io/writers.py`.
   normal. `SEQP` vs `ERR` = tumour alt above learned substitution error rate.
   Fisher alone assume shared error rate, so depth asymmetry alone look
   significant.
-- Error rate learned from normal, excluding sites whose normal allele fraction
-  exceeds `--max-normal-af`. Drop that exclusion = estimate absorb the
-  heteroplasmy it must detect. Exclusion threshold is that flag, never a
-  separate constant: two numbers for one judgement drift apart.
+- Error rate learned as `max(normal, tumor)` background per substitution,
+  excluding sites exceeding both `--max-normal-af` (or `--min-tumor-af` for
+  tumour) and `max(2, --min-alt-observations)`. Single error reads at shallow
+  depth (`< 1 / max_normal_af`) must not be excluded or `ERR` collapses to
+  `1e-6`. Tumour background raises the floor for FFPE-style damage asymmetry.
+- Normal-only (`tumor_ac == 0`) sites are not emitted; BH `EQ` runs only over
+  callable sites with `tumor_ac >= --min-alt-observations`. VCF `GT` reflects
+  observed counts (`0/0`, `0/1`, `1/1`), never hardcoded.
+- `POSSIBLE_NUMT` requires `tumor_ac <= --autosomal-median-depth` AND either
+  `normal_ac > 0` or `(1 - tumor_af)^normal_dp >= 0.05`, so clean somatic
+  variants with deep normal coverage are not flagged as germline NuMTs.
+- Inter-chromosomal chimeric mates (`next_reference_id != reference_id`) are
+  excluded via shared `is_chimeric_mate`; end-trimming uses shared
+  `aligned_query_bounds` (soft-clip aware); overlapping mate disagreements
+  downgrade quality to `Q_high - Q_low`.
+- `--input-is-consensus` removed: it was inert beyond requiring
+  `--deduplication none`.
 - Orientation test only valid when both mates present. Single-end/orphan input
   leave F1R2/F2R1 zero; test must return 1.0, never flag.
 - Outputs = VCF + `.tbi` + callable BED. No TSV, no sidecar JSON, no log.
