@@ -56,15 +56,18 @@ in `processing/` or `file_io/writers.py`.
 - `run` default HDF5 + fragment-length-aware deduplication.
 - `tenx` default Signac-compatible text + alignment-start deduplication.
 - `call` treat every BAM in its input directory as one bulk sample.
-- Deduplication per cell, keyed on alignment start, strand, optionally template
-  length. Runs after every read filter, never before: a failing read must not
-  claim a key and displace a passing duplicate.
-- `umi` mode keys on cell + `UB` tag + strand, chained forward through the
-  coordinate-sorted stream and bounded to `UMI_DEDUP_WINDOW` (500bp,
+- Deduplication per cell, keyed on unclipped 5' coordinate (`reference_end +
+  right_clip` on reverse), strand, optionally template length. Runs after every
+  read filter (`is_usable_primary`, MAPQ, NH/NM, sequence), never before: a
+  failing read must not claim a key and displace a passing duplicate.
+- `umi` mode keys on cell + `--umi-tag` (default `UB`) + template strand
+  (`is_reverse ^ is_read2` for PE so R1/R2 collapse), chained forward through
+  the coordinate-sorted stream and bounded to `UMI_DEDUP_WINDOW` (500bp,
   `processing/pileup.py`). UMI alone not safe key on 16.6kb contig: two
   unrelated molecules share 12bp UMI by chance, and unbounded key silently
   dropped one (53,314 reads recovered on one real 10x run once bounded). Read
-  without `UB` fall back to start + strand, never dropped. Single-cell only.
+  without UMI tag fall back to start + strand, never dropped; pipeline warns if
+  absent on all reads. Single-cell only.
 - `scrna` preset uses `umi`. On real 10x GEX chrM (22,037 cells)
   `alignment_start` kept 17.8M reads where `(CB, UB)` collapse gives 7.2M — a
   2.49x overcount from merging molecules that share a start.
@@ -73,10 +76,11 @@ in `processing/` or `file_io/writers.py`.
   `mito_length` is never assumed to be 16,569.
 - CIGAR insertions advance query offset. Lose that = silently shift every base
   after insertion onto wrong reference position.
-- Tn5 cut sites record exactly one insertion per retained read, at read's
-  outermost aligned reference base. Cut totals must equal retained read count,
-  so `n_reads`/`n_paired` increment only after the MAPQ and missing-sequence
-  filters. Disable with `--no-tn5` on `run`, `tenx`, or `call`.
+- Tn5 cut sites record exactly one insertion per retained read, at the Tn5
+  homodimer center (`+4` forward, `-5` reverse, clamped to contig bounds). Cut
+  totals must equal retained read count, so `n_reads`/`n_paired` increment only
+  after the MAPQ and missing-sequence filters. Disable with `--no-tn5` on `run`,
+  `tenx`, or `call`.
 - `--assay` (on `run` only) fill options user left at default; explicit flag
   always win, warn when the two disagree. Preset set existing options only —
   counting kernel stay assay-blind. Table `ASSAY_PRESETS` in `cli/options.py`.
@@ -91,7 +95,10 @@ in `processing/` or `file_io/writers.py`.
 - `--panel-bed` scope `coverage_breadth` to targeted bases. `mean_depth` and
   `median_depth` stay whole-contig, so they remain comparable across runs.
 - `--max-strand-bias` means `|forward - reverse| / total` everywhere, single-cell
-  and paired. Single-cell default `1.0` = no-op.
+  and paired, gated at `MIN_STRAND_BIAS_COUNT` (6) so low-depth binomial noise
+  is not destroyed. Single-cell default `1.0` = no-op.
+- `metadata.h5` stores `total_bases` and `n_reads` as `int64`. Positions
+  exceeding `uint16` (65,535) emit a warning rather than saturating silently.
 - `mean_depth` and `median_depth` average over covered positions only — historic,
   inconsistent with `genome_coverage`. Changing it = QC-visible break.
 - HDF5 matrices stored positions × cells; `hdf5r` read transposed cells ×

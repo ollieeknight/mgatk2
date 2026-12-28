@@ -84,11 +84,12 @@ HDF5, and generates an HTML QC report. The R helpers in
 [R/mgatk2_functions.R](R/mgatk2_functions.R) read that output; see
 [R/README.md](R/README.md).
 
-`--input` also accepts a BAM directly, or a 10x Multi / CITE-seq `outs/`
-directory (`per_sample_outs/<sample>/count/sample_alignments.bam`). The matching
-barcode file is found automatically in both cases. Where a Multi `outs/` holds
-more than one demultiplexed sample, point `--input` at that sample's
-`sample_alignments.bam`.
+`--input` also accepts a BAM directly, a Cell Ranger GEX `outs/` directory
+(`possorted_genome_bam.bam` + `filtered_feature_bc_matrix/barcodes.tsv.gz`), or
+a 10x Multi / CITE-seq `outs/` directory (`per_sample_outs/<sample>/count/sample_alignments.bam`).
+The matching barcode file is found automatically in all cases. Where a Multi
+`outs/` holds more than one demultiplexed sample, point `--input` at that
+sample's `sample_alignments.bam`.
 
 ### Checking a configuration before committing to it
 
@@ -170,6 +171,7 @@ The reference allele table is inferred from aggregate counts across all cells.
     --nh-max INT             Maximum NH tag; 0 disables, 1 matches mgatk [default: 0]
     --nm-max INT             Maximum NM/nM tag; 0 disables, 4 matches mgatk [default: 0]
 -d, --deduplication CHOICE   alignment_and_fragment_length | alignment_start | umi | none
+    --umi-tag TEXT           BAM tag holding the UMI when --deduplication umi is active [default: UB]
 -f, --format CHOICE          hdf5 | txt
     --no-tn5                 Skip Tn5 cut site tracking, for RNA-seq or WGS
     --assay CHOICE           scatac | scrna | tapestri (`run` only)
@@ -210,17 +212,22 @@ explicit flag always wins, and mgatk2 warns when the two disagree.
 Why each differs:
 
 - **scatac** is the historical default, and the only assay where Tn5 cut sites
-  mean anything.
-- **scrna** collapses reads sharing a cell barcode + UMI (`UB` tag), falling
-  back to `alignment_start` per-read when the tag is absent. Measured against
-  real 10x GEX data: the old `alignment_start` default overcounted chrM depth
-  2.49x (17.8M reads where true UMI collapse gives 7.2M), because independent
-  molecules that happen to start at the same base were wrongly merged.
+  mean anything. Note: single-cell counting does not collapse overlapping R1/R2
+  mates; short nucleosome-free mtDNA fragments can count overlapping bases twice.
+- **scrna** collapses reads sharing a cell barcode + UMI (`--umi-tag`, default
+  `UB`), falling back to `alignment_start` per-read when the tag is absent
+  (warns if absent on all reads). Measured against real 10x GEX data: the old
+  `alignment_start` default overcounted chrM depth 2.49x (17.8M reads where true
+  UMI collapse gives 7.2M), because independent molecules that happen to start
+  at the same base were wrongly merged. Note: mt-mRNA/rRNA modifications (e.g.
+  m1A at m.1374/m.2617) can mimic heteroplasmy in RNA.
 - **tapestri** is amplicon data. Every molecule from one amplicon shares a start
   coordinate, so coordinate deduplication would discard nearly all of them —
   the preset forces `none`. Fixed primer starts also make end trimming remove
-  the same bases from every read, so it is disabled. Barcodes come from the read
-  group rather than a `CB` tag.
+  the same bases from every read, so it is disabled; clip synthetic PCR primers
+  upstream (e.g. `fgbio ClipBam` or `cutadapt`) so primer-site variants are not
+  diluted by reference primer sequence. Barcodes come from the read group rather
+  than a `CB` tag.
 
 For a targeted panel, pass `--panel-bed` so coverage breadth is reported against
 the bases the panel actually targets rather than all 16,569:
@@ -285,20 +292,25 @@ Four strategies are available on `run`, `tenx`, and `call`; `paired` offers the
 first, second, and fourth (no UMI-aware option):
 
 1. **`alignment_and_fragment_length`** (default for `run`, `call`, and `paired`):
-   duplicates share alignment start, strand, *and* template length. The most
-   stringent option, and the right one for paired-end data.
-2. **`alignment_start`** (default for `tenx`): duplicates share alignment start
-   and strand. Close to Picard MarkDuplicates, and matches original mgatk.
-3. **`umi`** (default for `--assay scrna`): duplicates share a cell barcode and
-   `UB` tag value within 500bp (a 12bp UMI can collide by chance across
-   unrelated loci on a 16.6kb contig; the window bounds the collapse to
-   plausible same-molecule fragmentation). Falls back to `alignment_start`
-   per-read when the tag is absent.
+   duplicates share unclipped 5' coordinate (`reference_end + right_clip` for
+   reverse reads), strand, *and* template length. The most stringent option, and
+   the right one for paired-end data.
+2. **`alignment_start`** (default for `tenx`): duplicates share unclipped 5'
+   coordinate and strand. Close to Picard MarkDuplicates, and matches original
+   mgatk.
+3. **`umi`** (default for `--assay scrna`): duplicates share a cell barcode,
+   UMI tag (`--umi-tag`, default `UB`), and template strand within 500bp (a 12bp
+   UMI can collide by chance across unrelated loci on a 16.6kb contig; the
+   window bounds the collapse to plausible same-molecule fragmentation, and
+   template strand collapses paired-end R1/R2 of the same UMI). Falls back to
+   `alignment_start` per-read when the tag is absent and warns if absent on all
+   reads.
 4. **`none`**: keep every otherwise eligible alignment. Use this for input that
    is already deduplicated or UMI-consensus collapsed.
 
-Deduplication is applied per cell, after the MAPQ, NH/NM, and missing-sequence
-filters, so a read that fails a filter can never displace a duplicate that passes.
+Deduplication is applied per cell, after the MAPQ, QC-fail, chimeric-mate,
+NH/NM, and missing-sequence filters, so a read that fails a filter can never
+displace a duplicate that passes.
 
 The mitochondrial contig is taken from the BAM header: `-g` names it, and when
 that name is a mitochondrial spelling (`chrM`, `MT`, `M`, `chrMT`) absent from the
@@ -320,14 +332,17 @@ growing its memory. Each shard decodes chrM independently, so decode work scales
 with shard count while wall time does not: a deliberate trade for a single-pass
 design with bounded memory and no inter-process read traffic.
 
-Tn5 cut sites record one insertion per retained read, at the read's outermost
-aligned reference base, so the cut total always equals the retained read count
-in `qc/cell_stats.csv`. They are meaningful for ATAC data; use `--no-tn5` for
-RNA-seq or WGS.
+Tn5 cut sites record one insertion per retained read at the Tn5 homodimer center
+(+4 bp forward, -5 bp reverse, clamped to contig bounds), so the cut total
+always equals the retained read count in `qc/cell_stats.csv`. They are
+meaningful for ATAC data; use `--no-tn5` for RNA-seq or WGS.
 
 `--max-strand-bias` is the per-base imbalance `|forward - reverse| / total`, the
 same metric `paired` uses. At the single-cell default of `1.0` the filter is off;
-above the threshold, a base's counts are zeroed.
+above the threshold (at positions with >= 6 observations), a base's counts are
+zeroed. End-trimming (`--min-distance-from-end`) measures from aligned read ends
+(ignoring soft clips). Linear-reference single-cell runs have no circular
+D-loop shifting, so coverage drops near m.1/m.16569.
 
 ## Paired tumour/normal analysis
 
