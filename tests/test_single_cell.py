@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from analysis.report import generate_html_report, load_report_data
+from analysis.report import generate_html_report, load_report_data, tn5_dinucleotide_counts
 from cli import cli
 from cli.options import apply_assay_preset
 from cli.utils import auto_detect_10x_structure, check_alignment, load_panel_positions
@@ -789,3 +789,18 @@ def test_report_tolerates_barcode_metadata_without_total(tmp_path):
         f.create_group("barcode_metadata").create_dataset("passed_filters", data=[1, 2])
 
     assert load_report_data(counts, metadata)["total_fragments"] is None
+    assert load_report_data(counts, metadata)["n_reads"] is None
+
+
+def test_tn5_dinucleotide_context_reverse_complements_reverse_strand():
+    # Reference: A C G T (indices 0..3).
+    # Forward cut at pos 0 -> "AC"; reverse cut at pos 2 -> revcomp("CG") = "CG",
+    # reverse cut at pos 1 -> revcomp("AC") = "GT".
+    counts = tn5_dinucleotide_counts(
+        np.array([2, 0, 0, 0]),
+        np.array([0, 3, 0, 0]),
+        ["A", "C", "G", "T"],
+    )
+    assert counts["AC"] == 2
+    assert counts["GT"] == 3
+    assert sum(counts.values()) == 5

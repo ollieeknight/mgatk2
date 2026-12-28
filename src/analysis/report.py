@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 PLOT_DPI = 150
 
 _DEPTH_TICKS = [1, 5, 10, 20, 30, 40, 50, 100, 200, 300, 400, 500, 1000, 5000, 10000]
+_COMPLEMENT = {"A": "T", "C": "G", "G": "C", "T": "A"}
 
 
 def plot_to_base64(fig):
@@ -99,6 +100,7 @@ def load_report_data(counts_file: Path, metadata_file: Path) -> dict:
         data["mean_depth"] = f["mean_depth"][:]
         data["genome_coverage"] = f["genome_coverage"][:]
         data["total_bases"] = f["total_bases"][:]
+        data["n_reads"] = f["n_reads"][:] if "n_reads" in f else None
         data["reference"] = [base.decode() for base in f["reference"][:]]
         # The column exists only when the barcode CSV carried one.
         data["total_fragments"] = (
@@ -148,14 +150,24 @@ def create_read_start_sites_plot(tn5_fwd, tn5_rev, coverage_total):
     return _track_plot(label, draw, len(starts))
 
 
-def create_tn5_insertion_context_plot(tn5_fwd, tn5_rev, reference):
-    """Dinucleotide context of Tn5 insertion sites."""
-    total_tn5 = tn5_fwd + tn5_rev
+def tn5_dinucleotide_counts(tn5_fwd, tn5_rev, reference) -> dict[str, int]:
+    """5'->3' dinucleotide counts at Tn5 cut sites (reverse-complemented on rev strand)."""
     dinuc_counts = {first + second: 0 for first in "ACGT" for second in "ACGT"}
-    for pos in np.flatnonzero(total_tn5[:-1]):
+    for pos in np.flatnonzero(tn5_fwd[:-1]):
         dinuc = reference[pos] + reference[pos + 1]
         if dinuc in dinuc_counts:
-            dinuc_counts[dinuc] += int(total_tn5[pos])
+            dinuc_counts[dinuc] += int(tn5_fwd[pos])
+    for pos in np.flatnonzero(tn5_rev[1:]) + 1:
+        b1 = _COMPLEMENT.get(reference[pos])
+        b2 = _COMPLEMENT.get(reference[pos - 1])
+        if b1 and b2:
+            dinuc_counts[b1 + b2] += int(tn5_rev[pos])
+    return dinuc_counts
+
+
+def create_tn5_insertion_context_plot(tn5_fwd, tn5_rev, reference):
+    """Dinucleotide context of Tn5 insertion sites."""
+    dinuc_counts = tn5_dinucleotide_counts(tn5_fwd, tn5_rev, reference)
 
     dinucs = sorted(dinuc_counts)
     counts = [dinuc_counts[d] for d in dinucs]
@@ -224,10 +236,10 @@ def create_depth_vs_fragments_plot(mean_depth, total_fragments):
     return _log_scatter(total_fragments, mean_depth, "Total fragments (log10)")
 
 
-def create_reads_vs_depth_plot(mean_depth, total_bases):
-    """Estimated read count against mtDNA depth, for scRNA-seq."""
-    # total_bases does not record read count; 150 bp is a useful scRNA-seq estimate.
-    return _log_scatter(total_bases / 150.0, mean_depth, "Number of reads (log10)")
+def create_reads_vs_depth_plot(mean_depth, total_bases, n_reads=None):
+    """Retained read count against mtDNA depth (falls back to total_bases / 150 for older HDF5)."""
+    reads = n_reads if n_reads is not None else total_bases / 150.0
+    return _log_scatter(reads, mean_depth, "Number of reads (log10)")
 
 
 def _load_run_config(output_dir: Path) -> dict:
@@ -479,7 +491,9 @@ def generate_html_report(output_dir: Path, title: str, tn5: bool = True) -> Path
             ),
             _plot_pair(
                 "Number of reads",
-                create_reads_vs_depth_plot(data["mean_depth"], data["total_bases"]),
+                create_reads_vs_depth_plot(
+                    data["mean_depth"], data["total_bases"], data.get("n_reads")
+                ),
                 "chrM coverage",
                 create_depth_vs_coverage_plot(data["mean_depth"], data["genome_coverage"]),
             ),
