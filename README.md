@@ -272,9 +272,12 @@ used no panel.
 ```
 -i, --input-fasta FILE   Reference FASTA, plain or .gz [required]
 -o, --output-fasta FILE  Output FASTA; gzipped when the name ends in .gz [required]
--g, --genome TEXT        hg38, hg19, GRCh38, GRCh37, mm10, mm9, GRCm38, GRCm37 [required]
+-g, --genome TEXT        Bundled build: hg38, hg19, GRCh38, GRCh37, mm10, mm9, GRCm38, GRCm37
+-b, --blacklist FILE     Custom nuclear NUMT BED (e.g. for T2T-CHM13 or other assemblies)
 -v, --verbose            Verbose logging
 ```
+
+Specify either `--genome` or `--blacklist`.
 
 ```bash
 mgatk2 hardmask-fasta -i GRCh38.fa -o GRCh38.numt_masked.fa.gz -g hg38

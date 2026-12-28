@@ -35,18 +35,28 @@ logger = logging.getLogger(__name__)
 @click.option(
     "--genome",
     "-g",
-    required=True,
-    help="Genome build (hg38, hg19, GRCh38, GRCh37, mm10, mm9, GRCm38, GRCm37)",
+    default=None,
+    help="Bundled genome build (hg38, hg19, GRCh38, GRCh37, mm10, mm9, GRCm38, GRCm37)",
+)
+@click.option(
+    "--blacklist",
+    "-b",
+    "custom_blacklist",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Custom nuclear NUMT BED file (e.g. for T2T-CHM13 or other assemblies)",
 )
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging")
-def hardmask_fasta(input_fasta, output_fasta, genome, verbose):
+def hardmask_fasta(input_fasta, output_fasta, genome, custom_blacklist, verbose):
     """Hard-mask reference genome FASTA with blacklists"""
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
+    if bool(genome) == bool(custom_blacklist):
+        raise click.UsageError("Specify exactly one of --genome or --blacklist.")
 
     try:
         use_chr_prefix = detect_fasta_chr_prefix(Path(input_fasta))
-        blacklist_path = get_blacklist_path(genome)
+        blacklist_path = Path(custom_blacklist) if custom_blacklist else get_blacklist_path(genome)
         numt_regions = normalise_bed_chromosomes(
             load_blacklist_regions(blacklist_path), use_chr_prefix
         )
