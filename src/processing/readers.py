@@ -14,6 +14,7 @@ from processing.fragments import (
     deduplicate_fragments,
     group_reads_into_fragments,
 )
+from processing.pileup import is_chimeric_mate
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ class BAMReader:
             "supplementary_reads": 0,
             "missing_sequence_reads": 0,
             "missing_quality_reads": 0,
+            "chimeric_mate_reads": 0,
             "paired_reads": 0,
             "orphan_reads": 0,
             "improper_pair_reads": 0,
@@ -136,6 +138,9 @@ class BAMReader:
                         continue
                     if read.query_qualities is None:
                         stats["missing_quality_reads"] += 1
+                        continue
+                    if is_chimeric_mate(read):
+                        stats["chimeric_mate_reads"] += 1
                         continue
 
                     stats["paired_reads"] += int(read.is_paired)

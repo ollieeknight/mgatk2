@@ -13,7 +13,8 @@ from analysis.quality_stats import QualityHistograms, histogram_median, rank_sum
 from cli import cli
 from core.config import PairedConfig
 from core.exceptions import InvalidInputError
-from processing.paired_pileup import run_paired_pipeline
+from data.blacklists import load_bed_positions
+from processing.paired_pileup import estimate_error_rates, run_paired_pipeline
 
 
 def _config(paired_files, output, tumor="tumor_bam", normal="normal_bam", **kwargs):
@@ -110,7 +111,6 @@ def test_filters_flag_every_failed_check(paired_files, tmp_path):
         "LOW_ALT_OBSERVATIONS",
         "HIGH_NORMAL_AF",
         "BLACKLIST",
-        "STRAND_BIAS",
         "NOT_SIGNIFICANT",
     }
 
@@ -128,16 +128,129 @@ def test_sequencing_error_rate_gates_weak_alternate_support(paired_files, tmp_pa
     assert "WEAK_EVIDENCE" not in clean["filter"]
 
 
-def test_numt_filter_needs_autosomal_depth(paired_files, tmp_path):
-    tumor, normal = _histograms(20, 1000), _histograms(0, 1000)
+def test_numt_filter_conditions_on_normal_evidence(paired_files, tmp_path):
+    tumor = _histograms(20, 1000)
+    with_depth = _config(paired_files, tmp_path, autosomal_median_depth=30.0)
 
-    without = _candidate(_config(paired_files, tmp_path), tumor, normal)
-    with_depth = _candidate(
-        _config(paired_files, tmp_path, autosomal_median_depth=30.0), tumor, normal
+    # Deep normal with 0 alt rules out a germline NuMT: clean somatic variant.
+    assert "POSSIBLE_NUMT" not in _candidate(with_depth, tumor, _histograms(0, 1000))["filter"]
+    # Normal carrying alt or too shallow to rule it out is flagged.
+    assert "POSSIBLE_NUMT" in _candidate(with_depth, tumor, _histograms(2, 1000))["filter"]
+    assert "POSSIBLE_NUMT" in _candidate(with_depth, tumor, _histograms(0, 50))["filter"]
+    # Disabled without --autosomal-median-depth.
+    assert (
+        "POSSIBLE_NUMT"
+        not in _candidate(_config(paired_files, tmp_path), tumor, _histograms(2, 1000))["filter"]
     )
 
-    assert "POSSIBLE_NUMT" not in without["filter"]
-    assert "POSSIBLE_NUMT" in with_depth["filter"]
+
+def test_estimate_error_rates_does_not_collapse_at_low_depth():
+    # At 50x depth, a single error read has AF=0.02 > 0.01 but count=1 < 3,
+    # so it must remain in the noise pool rather than collapsing ERR to 1e-6.
+    sample = QualityHistograms(10)
+    sample.counts[:, 0, 0] = 50
+    sample.counts[0, 0, 0] = 49
+    sample.counts[0, 1, 0] = 1
+    # Site 1 is a real heteroplasmy (25/50 = 0.50, count >= 3) and is excluded.
+    sample.counts[1, 0, 0] = 25
+    sample.counts[1, 1, 0] = 25
+
+    rates = estimate_error_rates(sample, "A" * 10, max_real_allele_fraction=0.01)
+    assert rates["A>C"] == pytest.approx(1 / 450)
+
+
+def test_strand_bias_does_not_reject_three_read_binomial_noise(paired_files, tmp_path):
+    config = _config(paired_files, tmp_path, circular_edge_bases=0)
+    # Balanced ref (50 fwd, 50 rev); 3 fwd / 0 rev alt is 25% likely by chance.
+    tumor = QualityHistograms(1)
+    tumor.counts[0, 0, 0] = 50
+    tumor.counts[0, 0, 1] = 50
+    tumor.counts[0, 1, 0] = 3
+    row = _candidate(config, tumor, _histograms(0, 100))
+    assert "STRAND_BIAS" not in row["filter"]
+
+    # At >=6 alt all on one strand, raw strand bias fires even if ref is skewed.
+    skewed = _histograms(6, 100)
+    assert "STRAND_BIAS" in _candidate(config, skewed, _histograms(0, 100))["filter"]
+
+
+def test_normal_only_and_uncallable_sites_do_not_inflate_bh(paired_files, tmp_path):
+    config = _config(
+        paired_files, tmp_path, min_tumor_depth=10, min_normal_depth=10, circular_edge_bases=0
+    )
+    tumor, normal = QualityHistograms(3), QualityHistograms(3)
+    # Pos 1: testable somatic hit (20/100 vs 0/100).
+    tumor.counts[0, 0, 0], tumor.counts[0, 1, 0] = 80, 20
+    normal.counts[0, 0, 0] = 100
+    # Pos 2: normal-only variant (must not be emitted).
+    tumor.counts[1, 0, 0] = 100
+    normal.counts[1, 0, 0], normal.counts[1, 1, 0] = 50, 50
+    # Pos 3: uncallable low-depth site (must not inflate BH m).
+    tumor.counts[2, 0, 0], tumor.counts[2, 1, 0] = 2, 1
+    normal.counts[2, 0, 0] = 2
+
+    rows = construct_candidates("chrM", "AAA", tumor, normal, config, set(), {})
+    assert [r["pos"] for r in rows] == [1, 3]
+    # Only pos 1 is testable (m=1), so its q-value equals its raw p-value.
+    assert rows[0]["enrich_q"] == pytest.approx(rows[0]["enrich_p"])
+    assert rows[1]["enrich_q"] == 1.0
+
+
+def test_chimeric_mate_reads_are_filtered_and_counted(paired_files, tmp_path):
+    bam_path = tmp_path / "chimeric.bam"
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "chrM", "LN": 40}, {"SN": "chr1", "LN": 100}],
+    }
+    with pysam.AlignmentFile(bam_path, "wb", header=header) as out:
+        for name, next_ref in (("good", 0), ("chimeric", 1)):
+            read = pysam.AlignedSegment(out.header)
+            read.query_name = name
+            read.query_sequence = "A" * 15
+            read.flag = 0x1 | 0x40
+            read.reference_id = 0
+            read.reference_start = 5
+            read.mapping_quality = 60
+            read.cigar = ((0, 15),)
+            read.query_qualities = pysam.qualitystring_to_array("D" * 15)
+            read.next_reference_id = next_ref
+            read.next_reference_start = 10
+            out.write(read)
+    pysam.index(str(bam_path))
+
+    config = _config(paired_files, tmp_path / "out")
+    config.tumor = str(bam_path)
+    result = run_paired_pipeline(config)
+    stats = _qc(result.outputs["vcf"])["inputs"]["tumor"]["statistics"]
+    assert stats["chimeric_mate_reads"] == 1
+    assert stats["retained_reads"] == 1
+
+
+def test_load_bed_positions_skips_headers(tmp_path):
+    bed = tmp_path / "panel.bed"
+    bed.write_text("# comment\ntrack name=mt\nbrowser position chrM:1-10\nchrM\t0\t3\n")
+    assert load_bed_positions(str(bed), "chrM") == {1, 2, 3}
+
+
+def test_vcf_genotypes_reflect_observed_alleles(paired_files, tmp_path):
+    config = _config(paired_files, tmp_path / "out", min_alt_observations=1, circular_edge_bases=0)
+    # Homoplasmic tumour variant (100% C, 0 A) vs clean normal (0% C).
+    tumor = _histograms(10, 10)
+    normal = _histograms(0, 10)
+    from file_io.paired_writers import write_paired_outputs
+
+    rows = construct_candidates("chrM", "A", tumor, normal, config, set(), {})
+    qc = {
+        "mgatk2_version": version("mgatk2"),
+        "parameters": {"max_normal_af": config.max_normal_af},
+        "reference": {"path": str(paired_files["reference"]), "chromosome": "chrM", "length": 1},
+        "inputs": {"tumor": {"path": config.tumor}, "normal": {"path": config.normal}},
+    }
+    outputs = write_paired_outputs(tmp_path / "vcf", "pair", "chrM", np.array([True]), rows, qc)
+    with pysam.VariantFile(outputs["vcf"]) as vcf:
+        record = next(iter(vcf))
+        assert record.samples["NORMAL"]["GT"] == (0, 0)
+        assert record.samples["TUMOR"]["GT"] == (1, 1)
 
 
 def test_histogram_median_and_rank_sum_separate_distributions():
@@ -366,7 +479,6 @@ def test_every_paired_option_is_accepted_by_the_command(paired_files, tmp_path):
             "0.5",
             "--circular-edge-bases",
             "2",
-            "--input-is-consensus",
             "--verbose",
         ],
     )

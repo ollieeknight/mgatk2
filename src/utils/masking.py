@@ -107,11 +107,12 @@ def mask_fasta(
         # BED is 0-based half-open, which is exactly Python slice semantics.
         masked = bytearray(sequence, "ascii")
         for start, end in by_chrom.get(chrom, []):
+            lo = max(0, start)
             stop = min(end, len(masked))
-            if stop > start:
-                masked[start:stop] = b"N" * (stop - start)
+            if stop > lo:
+                masked[lo:stop] = b"N" * (stop - lo)
                 stats["regions_masked"] += 1
-                stats["bases_masked"] += stop - start
+                stats["bases_masked"] += stop - lo
         joined = masked.decode("ascii")
         handle.write(f">{chrom}\n")
         for offset in range(0, len(joined), line_width):

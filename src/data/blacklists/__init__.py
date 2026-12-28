@@ -10,7 +10,10 @@ def load_bed_positions(bed_path: str, mito_chr: str) -> set[int]:
     positions: set[int] = set()
     with open(bed_path) as f:
         for line in f:
-            parts = line.rstrip("\n").split("\t")
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "track", "browser")):
+                continue
+            parts = stripped.split("\t")
             if len(parts) < 3 or parts[0] != mito_chr:
                 continue
             # BED is 0-based half-open; positions here are 1-based inclusive.

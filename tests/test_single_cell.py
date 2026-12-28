@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from click.testing import CliRunner
 
-from analysis.report import generate_html_report, load_report_data
+from analysis.report import generate_html_report, load_report_data, tn5_dinucleotide_counts
 from cli import cli
 from cli.options import apply_assay_preset
 from cli.utils import auto_detect_10x_structure, check_alignment, load_panel_positions
@@ -87,10 +87,10 @@ def test_shard_counts_by_strand_and_deduplicates(barcoded_bam):
     assert result.counts[1, :20, C, REV].tolist() == [1] * 20
     assert result.counts[1, :, :, FWD].sum() == 0
 
-    # Tn5 cut sites: forward reads at their start, reverse reads at their end.
-    assert result.tn5[0, 0, FWD] == 1
+    # Tn5 cut sites: +4 on forward reads, -5 on reverse reads.
     assert result.tn5[0, 4, FWD] == 1
-    assert result.tn5[1, 19, REV] == 1
+    assert result.tn5[0, 8, FWD] == 1
+    assert result.tn5[1, 14, REV] == 1
 
 
 def _umi_bam(tmp_path, alignment_factory, name, reads, length=40):
@@ -198,6 +198,8 @@ def test_hdf5_output_and_both_reports(barcoded_bam, tmp_path):
         np.testing.assert_array_equal(handle["C_rev"][:], result.counts[:, :, C, REV].T)
     with h5py.File(tmp_path / "output" / "metadata.h5") as handle:
         np.testing.assert_array_equal(handle["coverage"][:], result.depth.T)
+        np.testing.assert_array_equal(handle["n_reads"][:], result.n_reads)
+        assert handle["total_bases"].dtype == np.int64
         assert handle["reference"][0] == b"A"
 
     # Both report flavours read this layout; neither may drift from it.
@@ -263,26 +265,177 @@ def test_tn5_cut_total_equals_retained_read_count(barcoded_bam):
 
 
 def test_strand_bias_is_forward_minus_reverse_over_total(tmp_path, alignment_factory):
-    """Same metric as paired: |forward - reverse| / total."""
+    """Same metric as paired: |forward - reverse| / total, gated at >= 6 observations."""
     reference = tmp_path / "reference.fa"
     reference.write_text(">chrM\n" + "A" * 40 + "\n")
-    bam = alignment_factory(
-        tmp_path / "bias.bam",
-        reference,
-        [
-            {"name": "f", "start": 0, "sequence": "A" * 4, "tags": {"CB": "cell-1"}},
-            {"name": "r", "start": 0, "sequence": "A" * 4, "flag": 16, "tags": {"CB": "cell-1"}},
-            {"name": "f-only", "start": 10, "sequence": "A" * 4, "tags": {"CB": "cell-1"}},
+    reads = [
+        # Position 0: 3 fwd + 3 rev (balanced, survives max_strand_bias=0.0).
+        *[
+            {"name": f"f{i}", "start": 0, "sequence": "A" * 4, "tags": {"CB": "cell-1"}}
+            for i in range(3)
         ],
-    )
+        *[
+            {
+                "name": f"r{i}",
+                "start": 0,
+                "sequence": "A" * 4,
+                "flag": 16,
+                "tags": {"CB": "cell-1"},
+            }
+            for i in range(3)
+        ],
+        # Position 10: 6 fwd only (skewed at >= 6, zeroed).
+        *[
+            {"name": f"s{i}", "start": 10, "sequence": "A" * 4, "tags": {"CB": "cell-1"}}
+            for i in range(6)
+        ],
+        # Position 20: 1 fwd only (below MIN_STRAND_BIAS_COUNT, preserved).
+        {"name": "low", "start": 20, "sequence": "A" * 4, "tags": {"CB": "cell-1"}},
+    ]
+    bam = alignment_factory(tmp_path / "bias.bam", reference, reads)
 
-    config = counting_config(max_strand_bias=0.0)
+    config = counting_config(max_strand_bias=0.0, skip_deduplication=True)
     counts = scan_shard((str(bam), config, ["cell-1"], 0)).counts[0, :, A, :].sum(axis=1)
 
-    # Balanced position 0 has bias 0 and survives even a zero ceiling; the
-    # single-stranded position 10 has bias 1 and is removed.
-    assert counts[0] == 2
+    assert counts[0] == 6
     assert counts[10] == 0
+    assert counts[20] == 1
+
+
+def test_singlecell_softclip_trimming_and_5p_dedup(tmp_path, alignment_factory):
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">chrM\n" + "A" * 40 + "\n")
+    # Two forward duplicates: one unclipped at 5, one 2S-clipped at 7 (same unclipped 5'=5).
+    # Two reverse duplicates: different lengths but same 5' end (ref_end=25).
+    reads = [
+        {"name": "f1", "start": 5, "sequence": "A" * 10, "cigar": ((0, 10),), "tags": {"CB": "c1"}},
+        {
+            "name": "f2",
+            "start": 7,
+            "sequence": "CC" + "A" * 8,
+            "cigar": ((4, 2), (0, 8)),
+            "tags": {"CB": "c1"},
+        },
+        {
+            "name": "r1",
+            "start": 15,
+            "sequence": "C" * 10,
+            "flag": 16,
+            "cigar": ((0, 10),),
+            "tags": {"CB": "c1"},
+        },
+        {
+            "name": "r2",
+            "start": 17,
+            "sequence": "C" * 8,
+            "flag": 16,
+            "cigar": ((0, 8),),
+            "tags": {"CB": "c1"},
+        },
+    ]
+    bam = alignment_factory(tmp_path / "clip.bam", reference, reads)
+    result = scan_shard((str(bam), counting_config(use_fragment_length_dedup=False), ["c1"], 0))
+    assert result.n_reads.tolist() == [2]
+    assert result.duplicate_reads == 2
+
+    # Soft-clip-aware end trimming trims aligned ends, not the soft-clipped bases.
+    solo = alignment_factory(
+        tmp_path / "solo.bam",
+        reference,
+        [
+            {
+                "name": "s",
+                "start": 10,
+                "sequence": "GG" + "A" * 6,
+                "cigar": ((4, 2), (0, 6)),
+                "tags": {"CB": "c1"},
+            }
+        ],
+    )
+    trimmed = scan_shard((str(solo), counting_config(min_distance_from_end=1), ["c1"], 0))
+    assert trimmed.counts[0, 10, A, FWD] == 0
+    assert trimmed.counts[0, 11:15, A, FWD].tolist() == [1, 1, 1, 1]
+    assert trimmed.counts[0, 15, A, FWD] == 0
+
+
+def test_singlecell_filters_qcfail_and_chimeric_mates(tmp_path):
+    bam_path = tmp_path / "qc_chim.bam"
+    header = {
+        "HD": {"VN": "1.6", "SO": "coordinate"},
+        "SQ": [{"SN": "chrM", "LN": 40}, {"SN": "chr1", "LN": 100}],
+    }
+    import pysam
+
+    with pysam.AlignmentFile(bam_path, "wb", header=header) as out:
+        for name, flag, next_ref in (
+            ("good", 0x1 | 0x40, 0),
+            ("qcfail", 0x200, -1),
+            ("chimeric", 0x1 | 0x40, 1),
+        ):
+            read = pysam.AlignedSegment(out.header)
+            read.query_name = name
+            read.query_sequence = "A" * 10
+            read.flag = flag
+            read.reference_id = 0
+            read.reference_start = 5
+            read.mapping_quality = 60
+            read.cigar = ((0, 10),)
+            read.query_qualities = pysam.qualitystring_to_array("D" * 10)
+            read.next_reference_id = next_ref
+            read.next_reference_start = 10
+            read.set_tag("CB", "c1")
+            out.write(read)
+    pysam.index(str(bam_path))
+
+    result = scan_shard((str(bam_path), counting_config(skip_deduplication=True), ["c1"], 0))
+    assert result.n_reads.tolist() == [1]
+
+
+def test_umi_tag_configurable_pe_collapse_and_missing_warning(tmp_path, alignment_factory, caplog):
+    reference = tmp_path / "reference.fa"
+    reference.write_text(">chrM\n" + "A" * 40 + "\n")
+    # Paired-end R1 (fwd) + R2 (rev) carrying the same custom RX UMI collapse as one molecule.
+    reads = [
+        {
+            "name": "p1",
+            "start": 0,
+            "sequence": "A" * 10,
+            "flag": 0x1 | 0x40,
+            "tags": {"CB": "c1", "RX": "AAAACCCC"},
+        },
+        {
+            "name": "p1",
+            "start": 5,
+            "sequence": "A" * 10,
+            "flag": 0x1 | 0x80 | 0x10,
+            "tags": {"CB": "c1", "RX": "AAAACCCC"},
+        },
+    ]
+    bam = alignment_factory(tmp_path / "pe_umi.bam", reference, reads)
+    result = scan_shard((str(bam), counting_config(use_umi_dedup=True, umi_tag="RX"), ["c1"], 0))
+    assert result.n_reads.tolist() == [1]
+    assert result.duplicate_reads == 1
+
+    # Default UB tag is absent on all reads: pipeline warns clearly.
+    with caplog.at_level(logging.WARNING):
+        run_pipeline(
+            str(bam),
+            str(tmp_path / "warn_out"),
+            counting_config(use_umi_dedup=True, n_cores=1),
+            min_barcode_reads=1,
+        )
+    assert "No reads carried UMI tag 'UB'" in caplog.text
+
+
+def test_auto_detect_finds_10x_gex(tmp_path):
+    outs = tmp_path / "outs"
+    (outs / "filtered_feature_bc_matrix").mkdir(parents=True)
+    (outs / "possorted_genome_bam.bam").touch()
+    (outs / "filtered_feature_bc_matrix" / "barcodes.tsv.gz").touch()
+
+    bam_path, barcode_file = auto_detect_10x_structure(str(tmp_path))
+    assert bam_path.endswith("possorted_genome_bam.bam")
+    assert barcode_file.endswith("filtered_feature_bc_matrix/barcodes.tsv.gz")
 
 
 def test_load_barcode_csv_detects_the_schema(tmp_path):
@@ -303,6 +456,7 @@ EXPECTED_DEFAULTS = {
         "bam_path": ".",
         "output_format": "hdf5",
         "dedup_mode": "alignment_and_fragment_length",
+        "umi_tag": "UB",
         "base_qual": 20,
         "min_mapq": 30,
         "min_reads": 1,
@@ -321,6 +475,7 @@ EXPECTED_DEFAULTS = {
         "bam_path": ".",
         "output_format": "txt",
         "dedup_mode": "alignment_start",
+        "umi_tag": "UB",
         "base_qual": 0,
         "min_mapq": 0,
         "min_reads": 0,
@@ -338,6 +493,7 @@ EXPECTED_DEFAULTS = {
     "call": {
         "output_format": "hdf5",
         "dedup_mode": "alignment_and_fragment_length",
+        "umi_tag": "UB",
         "base_qual": 20,
         "min_mapq": 30,
         "min_distance_from_end": 5,
@@ -363,7 +519,6 @@ EXPECTED_DEFAULTS = {
         "mito_chr": "chrM",
         "autosomal_median_depth": None,
         "custom_blacklist": None,
-        "input_is_consensus": False,
     },
 }
 
@@ -634,3 +789,18 @@ def test_report_tolerates_barcode_metadata_without_total(tmp_path):
         f.create_group("barcode_metadata").create_dataset("passed_filters", data=[1, 2])
 
     assert load_report_data(counts, metadata)["total_fragments"] is None
+    assert load_report_data(counts, metadata)["n_reads"] is None
+
+
+def test_tn5_dinucleotide_context_reverse_complements_reverse_strand():
+    # Reference: A C G T (indices 0..3).
+    # Forward cut at pos 0 -> "AC"; reverse cut at pos 2 -> revcomp("CG") = "CG",
+    # reverse cut at pos 1 -> revcomp("AC") = "GT".
+    counts = tn5_dinucleotide_counts(
+        np.array([2, 0, 0, 0]),
+        np.array([0, 3, 0, 0]),
+        ["A", "C", "G", "T"],
+    )
+    assert counts["AC"] == 2
+    assert counts["GT"] == 3
+    assert sum(counts.values()) == 5

@@ -84,11 +84,12 @@ HDF5, and generates an HTML QC report. The R helpers in
 [R/mgatk2_functions.R](R/mgatk2_functions.R) read that output; see
 [R/README.md](R/README.md).
 
-`--input` also accepts a BAM directly, or a 10x Multi / CITE-seq `outs/`
-directory (`per_sample_outs/<sample>/count/sample_alignments.bam`). The matching
-barcode file is found automatically in both cases. Where a Multi `outs/` holds
-more than one demultiplexed sample, point `--input` at that sample's
-`sample_alignments.bam`.
+`--input` also accepts a BAM directly, a Cell Ranger GEX `outs/` directory
+(`possorted_genome_bam.bam` + `filtered_feature_bc_matrix/barcodes.tsv.gz`), or
+a 10x Multi / CITE-seq `outs/` directory (`per_sample_outs/<sample>/count/sample_alignments.bam`).
+The matching barcode file is found automatically in all cases. Where a Multi
+`outs/` holds more than one demultiplexed sample, point `--input` at that
+sample's `sample_alignments.bam`.
 
 ### Checking a configuration before committing to it
 
@@ -170,6 +171,7 @@ The reference allele table is inferred from aggregate counts across all cells.
     --nh-max INT             Maximum NH tag; 0 disables, 1 matches mgatk [default: 0]
     --nm-max INT             Maximum NM/nM tag; 0 disables, 4 matches mgatk [default: 0]
 -d, --deduplication CHOICE   alignment_and_fragment_length | alignment_start | umi | none
+    --umi-tag TEXT           BAM tag holding the UMI when --deduplication umi is active [default: UB]
 -f, --format CHOICE          hdf5 | txt
     --no-tn5                 Skip Tn5 cut site tracking, for RNA-seq or WGS
     --assay CHOICE           scatac | scrna | tapestri (`run` only)
@@ -210,17 +212,22 @@ explicit flag always wins, and mgatk2 warns when the two disagree.
 Why each differs:
 
 - **scatac** is the historical default, and the only assay where Tn5 cut sites
-  mean anything.
-- **scrna** collapses reads sharing a cell barcode + UMI (`UB` tag), falling
-  back to `alignment_start` per-read when the tag is absent. Measured against
-  real 10x GEX data: the old `alignment_start` default overcounted chrM depth
-  2.49x (17.8M reads where true UMI collapse gives 7.2M), because independent
-  molecules that happen to start at the same base were wrongly merged.
+  mean anything. Note: single-cell counting does not collapse overlapping R1/R2
+  mates; short nucleosome-free mtDNA fragments can count overlapping bases twice.
+- **scrna** collapses reads sharing a cell barcode + UMI (`--umi-tag`, default
+  `UB`), falling back to `alignment_start` per-read when the tag is absent
+  (warns if absent on all reads). Measured against real 10x GEX data: the old
+  `alignment_start` default overcounted chrM depth 2.49x (17.8M reads where true
+  UMI collapse gives 7.2M), because independent molecules that happen to start
+  at the same base were wrongly merged. Note: mt-mRNA/rRNA modifications (e.g.
+  m1A at m.1374/m.2617) can mimic heteroplasmy in RNA.
 - **tapestri** is amplicon data. Every molecule from one amplicon shares a start
   coordinate, so coordinate deduplication would discard nearly all of them —
   the preset forces `none`. Fixed primer starts also make end trimming remove
-  the same bases from every read, so it is disabled. Barcodes come from the read
-  group rather than a `CB` tag.
+  the same bases from every read, so it is disabled; clip synthetic PCR primers
+  upstream (e.g. `fgbio ClipBam` or `cutadapt`) so primer-site variants are not
+  diluted by reference primer sequence. Barcodes come from the read group rather
+  than a `CB` tag.
 
 For a targeted panel, pass `--panel-bed` so coverage breadth is reported against
 the bases the panel actually targets rather than all 16,569:
@@ -258,7 +265,6 @@ used no panel.
     --custom-blacklist FILE      BED of chrM positions to flag BLACKLIST
     --autosomal-median-depth FLOAT   Enables the POSSIBLE_NUMT filter
     --circular-edge-bases INT    Linear-reference edge width to flag [default: 500]
-    --input-is-consensus         Declare UMI-consensus input (needs --deduplication none)
 ```
 
 ### `mgatk2 hardmask-fasta`
@@ -266,9 +272,12 @@ used no panel.
 ```
 -i, --input-fasta FILE   Reference FASTA, plain or .gz [required]
 -o, --output-fasta FILE  Output FASTA; gzipped when the name ends in .gz [required]
--g, --genome TEXT        hg38, hg19, GRCh38, GRCh37, mm10, mm9, GRCm38, GRCm37 [required]
+-g, --genome TEXT        Bundled build: hg38, hg19, GRCh38, GRCh37, mm10, mm9, GRCm38, GRCm37
+-b, --blacklist FILE     Custom nuclear NUMT BED (e.g. for T2T-CHM13 or other assemblies)
 -v, --verbose            Verbose logging
 ```
+
+Specify either `--genome` or `--blacklist`.
 
 ```bash
 mgatk2 hardmask-fasta -i GRCh38.fa -o GRCh38.numt_masked.fa.gz -g hg38
@@ -286,20 +295,25 @@ Four strategies are available on `run`, `tenx`, and `call`; `paired` offers the
 first, second, and fourth (no UMI-aware option):
 
 1. **`alignment_and_fragment_length`** (default for `run`, `call`, and `paired`):
-   duplicates share alignment start, strand, *and* template length. The most
-   stringent option, and the right one for paired-end data.
-2. **`alignment_start`** (default for `tenx`): duplicates share alignment start
-   and strand. Close to Picard MarkDuplicates, and matches original mgatk.
-3. **`umi`** (default for `--assay scrna`): duplicates share a cell barcode and
-   `UB` tag value within 500bp (a 12bp UMI can collide by chance across
-   unrelated loci on a 16.6kb contig; the window bounds the collapse to
-   plausible same-molecule fragmentation). Falls back to `alignment_start`
-   per-read when the tag is absent.
+   duplicates share unclipped 5' coordinate (`reference_end + right_clip` for
+   reverse reads), strand, *and* template length. The most stringent option, and
+   the right one for paired-end data.
+2. **`alignment_start`** (default for `tenx`): duplicates share unclipped 5'
+   coordinate and strand. Close to Picard MarkDuplicates, and matches original
+   mgatk.
+3. **`umi`** (default for `--assay scrna`): duplicates share a cell barcode,
+   UMI tag (`--umi-tag`, default `UB`), and template strand within 500bp (a 12bp
+   UMI can collide by chance across unrelated loci on a 16.6kb contig; the
+   window bounds the collapse to plausible same-molecule fragmentation, and
+   template strand collapses paired-end R1/R2 of the same UMI). Falls back to
+   `alignment_start` per-read when the tag is absent and warns if absent on all
+   reads.
 4. **`none`**: keep every otherwise eligible alignment. Use this for input that
    is already deduplicated or UMI-consensus collapsed.
 
-Deduplication is applied per cell, after the MAPQ, NH/NM, and missing-sequence
-filters, so a read that fails a filter can never displace a duplicate that passes.
+Deduplication is applied per cell, after the MAPQ, QC-fail, chimeric-mate,
+NH/NM, and missing-sequence filters, so a read that fails a filter can never
+displace a duplicate that passes.
 
 The mitochondrial contig is taken from the BAM header: `-g` names it, and when
 that name is a mitochondrial spelling (`chrM`, `MT`, `M`, `chrMT`) absent from the
@@ -321,14 +335,17 @@ growing its memory. Each shard decodes chrM independently, so decode work scales
 with shard count while wall time does not: a deliberate trade for a single-pass
 design with bounded memory and no inter-process read traffic.
 
-Tn5 cut sites record one insertion per retained read, at the read's outermost
-aligned reference base, so the cut total always equals the retained read count
-in `qc/cell_stats.csv`. They are meaningful for ATAC data; use `--no-tn5` for
-RNA-seq or WGS.
+Tn5 cut sites record one insertion per retained read at the Tn5 homodimer center
+(+4 bp forward, -5 bp reverse, clamped to contig bounds), so the cut total
+always equals the retained read count in `qc/cell_stats.csv`. They are
+meaningful for ATAC data; use `--no-tn5` for RNA-seq or WGS.
 
 `--max-strand-bias` is the per-base imbalance `|forward - reverse| / total`, the
 same metric `paired` uses. At the single-cell default of `1.0` the filter is off;
-above the threshold, a base's counts are zeroed.
+above the threshold (at positions with >= 6 observations), a base's counts are
+zeroed. End-trimming (`--min-distance-from-end`) measures from aligned read ends
+(ignoring soft clips). Linear-reference single-cell runs have no circular
+D-loop shifting, so coverage drops near m.1/m.16569.
 
 ## Paired tumour/normal analysis
 
@@ -349,7 +366,7 @@ same test. The output keeps somatic conventions so it slots into existing tools,
 which is also why column names and VCF fields use American spelling (`tumor_af`,
 `normal_dp`) while the prose stays British.
 
-For UMI-consensus input, declare it and do not deduplicate a second time:
+For UMI-consensus or already-deduplicated input, skip coordinate deduplication:
 
 ```bash
 mgatk2 paired \
@@ -358,15 +375,16 @@ mgatk2 paired \
   --reference GRCh38.fa \
   --output results \
   --sample-name pair \
-  --deduplication none \
-  --input-is-consensus
+  --deduplication none
 ```
 
 The FASTA defines `REF`; observed major alleles never replace it. Overlapping
-mates contribute at most one observation per position, with higher base quality
-resolving a disagreement and equal-quality disagreements masked. Missing-quality,
-duplicate, QC-failed, unmapped, secondary, and supplementary reads are excluded
-and counted in QC.
+mates contribute at most one observation per position: higher base quality
+resolves a disagreement with quality downgraded to `Q_high - Q_low` (dropped if
+below `--quality`), and equal-quality disagreements are masked. End-trimming
+(`--min-distance-from-end`) measures from aligned ends (ignoring soft clips).
+Missing-quality, duplicate, QC-failed, unmapped, secondary, supplementary, and
+inter-chromosomal chimeric-mate reads are excluded and counted in QC.
 
 ### Outputs
 
@@ -421,12 +439,13 @@ bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%QUAL\t%FILTER[\t%DP\t%AD\t%AF]\n' 
 Two independent questions must both be answered before a variant passes:
 
 1. **Is the tumour enriched over the normal?** A one-sided Fisher exact test,
-   Benjamini-Hochberg adjusted across every observed allele (`EP`, `EQ`).
+   Benjamini-Hochberg adjusted across testable (callable, `tumor_ac >=
+   --min-alt-observations`) alleles (`EP`, `EQ`).
 2. **Is the tumour alternate above sequencing noise?** A per-substitution error
-   rate is learned from the normal, excluding any site whose normal allele
-   fraction exceeds `--max-normal-af` because that is a plausible real allele,
-   and the tumour alternate count is tested against it with a binomial (`ERR`,
-   `SEQP`).
+   rate is learned as the maximum of the normal and tumour background rates
+   (excluding sites exceeding both `--max-normal-af` and `--min-alt-observations`
+   so shallow depth does not collapse the estimate), and the tumour alternate
+   count is tested against it with a binomial (`ERR`, `SEQP`).
 
 Both are needed. A Fisher test alone assumes the two samples share an error
 rate, so a difference in depth can look significant on its own.
@@ -441,12 +460,12 @@ rate, so a difference in depth can look significant on its own.
 | `HIGH_NORMAL_AF` | Normal AF above `--max-normal-af` | `normal_artifact`, `germline` |
 | `WEAK_EVIDENCE` | Alternate support consistent with `ERR` | `weak_evidence` |
 | `NOT_SIGNIFICANT` | Enrichment `EQ` above 0.05 | — |
-| `STRAND_BIAS` | `SP` below 0.001, or strand skew above `--max-strand-bias` | `strand_bias` |
+| `STRAND_BIAS` | `SP` below 0.001, or (at `tumor_ac >= 6`) strand skew above `--max-strand-bias` | `strand_bias` |
 | `ORIENTATION_BIAS` | `OP` below 0.001 | `orientation` |
 | `BASE_QUAL` / `MAP_QUAL` / `POSITION` | Alternate observations systematically worse than reference on `RSBQ` / `RSMQ` / `RSPOS` | `base_qual`, `map_qual`, `position` |
 | `BLACKLIST` | Position in `--custom-blacklist` | — |
 | `CIRCULAR_EDGE_UNRESOLVED` | Within `--circular-edge-bases` of a linear reference edge | — |
-| `POSSIBLE_NUMT` | Alternate support within `--autosomal-median-depth` | — |
+| `POSSIBLE_NUMT` | `tumor_ac <= --autosomal-median-depth` and normal carries alt or lacks depth to rule out a germline NuMT (`(1 - tumor_af)^normal_dp >= 0.05`) | — |
 
 The three rank-sum filters fire on a negative z-score only. A positive skew means
 the alternate observations are *better* than the reference ones, which is not
@@ -511,6 +530,24 @@ and the callable BED are unchanged.
 | `.mt_callable.bed.gz` | kept, unchanged |
 | `.mt_qc.json` | removed; the same JSON is the `##mgatk2_qc=` header line |
 | `.paired.log` | removed; it restated the run summary printed to stdout |
+
+### Output changes in v1.7.0
+
+These change counts, coordinates, or calls on the same input. Rerun rather than
+mix outputs with v1.6.0.
+
+| Change | Effect |
+|---|---|
+| `paired`: error rate learned as `max(normal, tumor)` background, requiring both `af > max_af` and `ac >= max(2, --min-alt-observations)` to exclude real alleles | Shallow normals (`< 100×`) no longer collapse `ERR` to `1e-6`, and FFPE-style tumour damage raises the noise floor |
+| `paired`: normal-only (`tumor_ac == 0`) rows dropped; BH `EQ` runs over callable sites with `tumor_ac >= --min-alt-observations`; VCF `GT` reflects observed counts (`0/0`, `0/1`, `1/1`) | Removes `p = 1` noise from BH multiple testing and fixes inverted/hardcoded `GT` |
+| `paired`: `POSSIBLE_NUMT` requires `normal_ac > 0` or `(1 - tumor_af)^normal_dp >= 0.05`; `STRAND_BIAS` ratio gated at `tumor_ac >= 6` | Clean somatic variants with deep normal coverage are no longer flagged as germline NuMTs; 3-read variants are no longer rejected by 25% binomial strand noise |
+| `paired`: `--input-is-consensus` removed (`declared_upstream_consensus` dropped from `##mgatk2_qc`) | Removed inert flag; pass `--deduplication none` directly |
+| Shared: inter-chromosomal chimeric mates (`next_reference_id != reference_id`) and `is_qcfail` filtered; `--min-distance-from-end` measures from aligned ends (soft-clip aware); overlapping mate disagreements downgrade quality to `Q_high - Q_low` | Removes nuclear NUMT chimeras, trims bases adjacent to soft clips, and prevents disagreed mate pairs from passing at full base quality |
+| Single-cell: coordinate dedup uses unclipped 5' coordinates (`reference_end + right_clip` on reverse); `--umi-tag` configurable (default `UB`), PE UMI collapses on template strand, warns if absent | Fixes reverse-strand/soft-clipped dedup and paired-end UMI double-counting |
+| Single-cell: Tn5 cut sites shifted `+4` (fwd) / `-5` (rev); HTML report reverse-complements rev-strand dinucleotides and plots exact `n_reads`; `metadata.h5` stores `total_bases` and `n_reads` as `int64` | True Tn5 homodimer center and motif context; exact read counts and no `float32` truncation |
+| Single-cell: `--max-strand-bias` gated at `>= 6` observations; `uint16` saturation warns | Low-depth single-cell bases are no longer zeroed; saturated positions are reported |
+| R helpers: `identify_variants` relaxes `n_cells_conf_detected` to `alt >= 2` when `min_strand_cor < 0` and computes `stabilise_variance = FALSE` over covered cells only; `rbind_mgatk_data` refreshes `refallele` | Fixes stranded scRNA-seq filtering, dropout variance inflation, and multi-run consensus |
+| `hardmask-fasta`: `--blacklist` / `-b` accepts custom nuclear NUMT BEDs (e.g. T2T-CHM13) | Supports assemblies beyond the four bundled builds |
 
 ### Output changes in v1.6.0
 

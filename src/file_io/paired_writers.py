@@ -117,6 +117,14 @@ def _add_vcf_headers(header: pysam.VariantHeader, qc: dict) -> None:
         header.add_sample(sample.upper())
 
 
+def _sample_gt(sample: str, row: dict, max_normal_af: float) -> tuple[int, int]:
+    """Derive GT from observed counts; normal noise below max_normal_af stays 0/0."""
+    ac = row[f"{sample}_ac"]
+    if ac == 0 or (sample == "normal" and row["normal_af"] <= max_normal_af):
+        return (0, 0)
+    return (1, 1) if row[f"{sample}_ref_count"] == 0 else (0, 1)
+
+
 def _write_vcf(path: Path, candidates: list[dict], qc: dict) -> None:
     source = _temporary_path(path, ".vcf")
     compressed = Path(f"{source}.gz")
@@ -150,11 +158,10 @@ def _write_vcf(path: Path, candidates: list[dict], qc: dict) -> None:
                 for key in ("rsbq", "rsbq_p", "rsmq", "rsmq_p", "rspos", "rspos_p"):
                     record.info[key.upper()] = row[key]
 
+                max_normal_af = qc["parameters"]["max_normal_af"]
                 for sample in SAMPLES:
                     call = record.samples[sample.upper()]
-                    # Somatic convention: the tumour carries the allele, the
-                    # normal is the reference-state comparator.
-                    call["GT"] = (0, 1) if sample == "tumor" else (0, 0)
+                    call["GT"] = _sample_gt(sample, row, max_normal_af)
                     call["DP"] = row[f"{sample}_dp"]
                     call["AD"] = (row[f"{sample}_ref_count"], row[f"{sample}_ac"])
                     call["AF"] = (row[f"{sample}_af"],)

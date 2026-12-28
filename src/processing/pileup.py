@@ -25,15 +25,62 @@ for _char, _idx in (("A", 0), ("C", 1), ("G", 2), ("T", 3)):
 # Reused so the hot loop never allocates a position vector.
 _POSITIONS = np.arange(1 << 16, dtype=np.int32)
 
+# Minimum total observations before the raw strand-imbalance ratio fires
+# (at n=3, 3:0 occurs 25% of the time by chance; at n=1, bias is always 1.0).
+MIN_STRAND_BIAS_COUNT = 6
+
 # A 12bp UMI can recur by chance across a 16.6kb contig, so UMI deduplication
 # only collapses reads within this many bases of the last kept read carrying
-# the same UMI and strand. 500bp covers 10x 3' fragment sizes.
-UMI_TAG = "UB"
+# the same UMI and template strand. 500bp covers 10x 3' fragment sizes.
 UMI_DEDUP_WINDOW = 500
+
+# Standard ATAC-seq Tn5 homodimer nick offsets (+4 forward, -5 reverse).
+TN5_FWD_SHIFT = 4
+TN5_REV_SHIFT = 5
 
 CIGAR_MATCH = (0, 7, 8)
 CIGAR_REF_ONLY = (2, 3)
 CIGAR_QUERY_ONLY = (1, 4)
+
+
+def aligned_query_bounds(cigar: list[tuple[int, int]], read_length: int) -> tuple[int, int]:
+    """Query span [start, end) excluding leading/trailing soft clips."""
+    left = 0
+    for op, length in cigar:
+        if op == 5:
+            continue
+        if op == 4:
+            left = length
+        break
+    right = 0
+    for op, length in reversed(cigar):
+        if op == 5:
+            continue
+        if op == 4:
+            right = length
+        break
+    return left, read_length - right
+
+
+def is_chimeric_mate(read) -> bool:
+    """True when a paired read's mate maps to a different contig (e.g. nuclear NUMT)."""
+    return (
+        read.is_paired
+        and not read.mate_is_unmapped
+        and read.next_reference_id >= 0
+        and read.next_reference_id != read.reference_id
+    )
+
+
+def is_usable_primary(read) -> bool:
+    """True for primary, mapped, QC-passing reads without an inter-chromosomal mate."""
+    return not (
+        read.is_unmapped
+        or read.is_secondary
+        or read.is_supplementary
+        or read.is_qcfail
+        or is_chimeric_mate(read)
+    )
 
 
 @dataclass
@@ -55,6 +102,8 @@ class ShardResult:
     kept: np.ndarray  # (n_cells,) bool, passed min_reads_per_cell
     total_reads: int  # chrM records seen (identical across shards)
     duplicate_reads: int  # duplicates dropped for this shard's cells
+    umi_missing_reads: int  # reads lacking umi_tag in umi mode (fell back to start)
+    saturated_positions: int  # (cell, pos) entries exceeding uint16 max (65535)
 
 
 def plan_shards(n_cells: int, config: PipelineConfig) -> int:
@@ -92,14 +141,15 @@ class _Shard:
         self.n_paired = np.zeros(self.n_cells, dtype=np.int64)
 
     def run(self) -> ShardResult:
-        total_reads, duplicates = self._accumulate()
+        total_reads, duplicates, umi_missing = self._accumulate()
         self._apply_strand_bias()
-        return self._summarise(total_reads, duplicates)
+        return self._summarise(total_reads, duplicates, umi_missing)
 
-    def _accumulate(self) -> tuple[int, int]:
+    def _accumulate(self) -> tuple[int, int, int]:
         config = self.config
         length = config.mito_length
         tag = config.barcode_tag
+        umi_tag = config.umi_tag
         nh_max = config.nh_max
         nm_max = config.nm_max
         min_mapq = config.min_mapq
@@ -119,6 +169,7 @@ class _Shard:
 
         total_reads = 0
         duplicates = 0
+        umi_missing = 0
         default_quals = np.full(1024, 60, dtype=np.uint8)
 
         # BGZF decompression threads: the shard's wall time is decode-bound.
@@ -126,7 +177,7 @@ class _Shard:
             for read in bam.fetch(config.mito_chr):
                 total_reads += 1
 
-                if read.is_unmapped or read.is_secondary or read.is_supplementary:
+                if not is_usable_primary(read):
                     continue
 
                 if is_bulk:
@@ -157,13 +208,20 @@ class _Shard:
                 if not sequence or not cigar:
                     continue
 
+                read_length = len(sequence)
+                aligned_start, aligned_end = aligned_query_bounds(cigar, read_length)
+                ref_end = read.reference_end or 0
+
                 # Deduplicate only reads that passed every filter, as mgatk
                 # does, so a failing read can never claim a duplicate's key.
                 if dedup:
-                    umi = read.get_tag(UMI_TAG) if use_umi and read.has_tag(UMI_TAG) else None
+                    umi = read.get_tag(umi_tag) if use_umi and read.has_tag(umi_tag) else None
                     if umi is not None:
-                        # Chained forward through the coordinate-sorted stream.
-                        chain_key = (umi, read.is_reverse)
+                        # Template strand keeps R1/R2 of one PE UMI on the same key.
+                        template_strand = (
+                            read.is_reverse ^ read.is_read2 if read.is_paired else read.is_reverse
+                        )
+                        chain_key = (umi, template_strand)
                         last_start = umi_last[cell].get(chain_key)
                         if (
                             last_start is not None
@@ -173,8 +231,16 @@ class _Shard:
                             continue
                         umi_last[cell][chain_key] = read.reference_start
                     else:
-                        # Reads without a UMI fall back to start and strand.
-                        key = (read.reference_start << 1) | int(read.is_reverse)
+                        if use_umi:
+                            umi_missing += 1
+                        # Unclipped 5' coordinate: reverse reads cut at ref_end + right_clip.
+                        right_clip = read_length - aligned_end
+                        five_prime = (
+                            (ref_end + right_clip)
+                            if read.is_reverse
+                            else (read.reference_start - aligned_start)
+                        )
+                        key = (max(0, five_prime) << 1) | int(read.is_reverse)
                         if use_fragment_length:
                             key |= abs(read.template_length or 0) << 32
                         cell_seen = seen[cell]
@@ -191,14 +257,15 @@ class _Shard:
                 strand = 1 if read.is_reverse else 0
 
                 if tn5 is not None:
-                    # Tn5 inserts at the read's outermost aligned reference base.
-                    # reference_end is set: reads without a CIGAR were skipped above.
-                    end = read.reference_end or 0
-                    cut = (end - 1) if read.is_reverse else read.reference_start
-                    if 0 <= cut < length:
-                        tn5[cell, cut, strand] += 1
+                    # Tn5 homodimer center: +4 on forward, -5 on reverse; clamped
+                    # to contig bounds so cut totals stay equal to retained reads.
+                    cut = (
+                        (ref_end - 1 - TN5_REV_SHIFT)
+                        if read.is_reverse
+                        else (read.reference_start + TN5_FWD_SHIFT)
+                    )
+                    tn5[cell, min(max(cut, 0), length - 1), strand] += 1
 
-                read_length = len(sequence)
                 bases = BASE_LUT[np.frombuffer(sequence.encode("ascii"), dtype=np.uint8)]
                 raw_quals = read.query_qualities
                 if raw_quals is None:
@@ -214,14 +281,15 @@ class _Shard:
                     quals,
                     read.reference_start,
                     cigar,
-                    read_length,
+                    aligned_start,
+                    aligned_end,
                     strand,
                     min_baseq,
                     min_dist,
                     length,
                 )
 
-        return total_reads, duplicates
+        return total_reads, duplicates, umi_missing
 
     @staticmethod
     def _count_read(
@@ -230,16 +298,17 @@ class _Shard:
         quals,
         reference_start,
         cigar,
-        read_length,
+        aligned_start,
+        aligned_end,
         strand,
         min_baseq,
         min_dist,
         mito_length,
     ):
         """Add one read's usable bases into a (mito_length, 4, 2) cell block."""
-        # Query positions outside this window are too close to a read end.
-        window_start = min_dist
-        window_end = read_length - min_dist
+        # Query positions outside this window are too close to an aligned read end.
+        window_start = aligned_start + min_dist
+        window_end = aligned_end - min_dist
 
         ref_pos = reference_start
         query_pos = 0
@@ -285,9 +354,9 @@ class _Shard:
             reverse = cell_counts[..., 1]
             totals = forward + reverse
             imbalance = np.maximum(forward, reverse) - np.minimum(forward, reverse)
-            cell_counts[(imbalance > max_bias * totals) & (totals > 0)] = 0
+            cell_counts[(imbalance > max_bias * totals) & (totals >= MIN_STRAND_BIAS_COUNT)] = 0
 
-    def _summarise(self, total_reads: int, duplicates: int) -> ShardResult:
+    def _summarise(self, total_reads: int, duplicates: int, umi_missing: int) -> ShardResult:
         length = self.config.mito_length
         kept = self.n_reads >= max(1, self.config.min_reads_per_cell)
         if not kept.all():
@@ -324,6 +393,7 @@ class _Shard:
         del covered_only
 
         base_totals = self.counts.sum(axis=(0, 3), dtype=np.int64)
+        saturated_positions = int(np.count_nonzero(depth > 65535))
         np.minimum(self.counts, 65535, out=self.counts)
         if self.tn5 is None:
             tn5 = np.zeros((self.n_cells, length, 2), dtype=np.uint16)
@@ -347,4 +417,6 @@ class _Shard:
             kept=kept,
             total_reads=total_reads,
             duplicate_reads=duplicates,
+            umi_missing_reads=umi_missing,
+            saturated_positions=saturated_positions,
         )

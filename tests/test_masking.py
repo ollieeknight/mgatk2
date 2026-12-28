@@ -80,3 +80,29 @@ def test_hardmask_fasta_command_runs_end_to_end(tmp_path):
     assert destination.exists()
     # Bundled BEDs are nuclear-side only, so chrM must survive untouched.
     assert "C" * 50 in destination.read_text().replace("\n", "")
+
+
+def test_hardmask_fasta_accepts_custom_blacklist_bed(tmp_path):
+    command_module = importlib.import_module("cli.commands.mask")
+    source = tmp_path / "chm13.fa"
+    source.write_text(">chr1\n" + "A" * 20 + "\n>chrM\n" + "C" * 20 + "\n")
+    bed = tmp_path / "chm13_numts.bed"
+    bed.write_text("chr1\t5\t10\n")
+    destination = tmp_path / "masked.fa"
+
+    result = CliRunner().invoke(
+        command_module.hardmask_fasta,
+        ["-i", str(source), "-o", str(destination), "--blacklist", str(bed)],
+    )
+    assert result.exit_code == 0, result.output
+    assert "AAAAANNNNNAAAAAAAAAA" in destination.read_text().replace("\n", "")
+
+    # Neither or both --genome and --blacklist must be rejected.
+    both = CliRunner().invoke(
+        command_module.hardmask_fasta,
+        ["-i", str(source), "-o", str(destination), "-g", "hg38", "-b", str(bed)],
+    )
+    neither = CliRunner().invoke(
+        command_module.hardmask_fasta, ["-i", str(source), "-o", str(destination)]
+    )
+    assert both.exit_code != 0 and neither.exit_code != 0

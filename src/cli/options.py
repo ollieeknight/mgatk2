@@ -170,11 +170,6 @@ paired_options = _apply(
                 "CIRCULAR_EDGE_UNRESOLVED and exclude from callable territory"
             ),
         ),
-        click.option(
-            "--input-is-consensus",
-            is_flag=True,
-            help="Declare upstream UMI-consensus inputs (requires --deduplication none)",
-        ),
         click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging"),
         click.option(
             "--dry-run",
@@ -474,9 +469,16 @@ def singlecell_options(preset: str):
             default=defaults["dedup_mode"],
             show_default=True,
             help=(
-                "Deduplication strategy. umi collapses reads sharing a cell and UB tag "
+                "Deduplication strategy. umi collapses reads sharing a cell and UMI tag "
                 "within 500bp, falling back to alignment_start when the tag is absent."
             ),
+        ),
+        click.option(
+            "--umi-tag",
+            "umi_tag",
+            default="UB",
+            show_default=True,
+            help="BAM tag holding the UMI when --deduplication umi is active",
         ),
         click.option(
             "--format",

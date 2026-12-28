@@ -35,6 +35,7 @@ read_mgatk_hdf5 <- function(dir) {
     coverage_breadth = meta[["genome_coverage"]][],
     total_bases = meta[["total_bases"]][]
   )
+  if ("n_reads" %in% names(meta)) cells$n_reads <- meta[["n_reads"]][]
   if ("barcode_metadata" %in% names(meta)) {
     group <- meta[["barcode_metadata"]]
     for (field in setdiff(names(group), "barcode")) cells[[field]] <- group[[field]][]
@@ -43,13 +44,17 @@ read_mgatk_hdf5 <- function(dir) {
   list(mats = mats, cells = cells, refallele = meta[["reference"]][])
 }
 
-# Combine runs that share a reference, e.g. several samples.
+# Combine runs that share a reference and refresh consensus reference alleles.
 rbind_mgatk_data <- function(...) {
   runs <- list(...)
   mats <- lapply(setNames(names(runs[[1]]$mats), names(runs[[1]]$mats)), function(n) {
     do.call(rbind, lapply(runs, function(x) x$mats[[n]]))
   })
-  list(mats = mats, cells = bind_rows(lapply(runs, `[[`, "cells")), refallele = runs[[1]]$refallele)
+  recompute_reference_alleles(list(
+    mats = mats,
+    cells = bind_rows(lapply(runs, `[[`, "cells")),
+    refallele = runs[[1]]$refallele
+  ))
 }
 
 subset_cells <- function(data, keep) {
@@ -102,11 +107,14 @@ position_stats <- function(data) {
 
 # mgatk/Signac variant statistics. VMR is the variance of per-cell allele
 # frequency over the bulk frequency (plus 1e-11); with stabilise_variance, cells
-# below low_coverage_threshold are held at the bulk frequency. Strand
-# correlation is taken over cells carrying the allele on either strand. For
-# RNA, where strand carries no information, pass min_strand_cor = -1.
+# below low_coverage_threshold are held at the bulk frequency; without it,
+# variance is computed over covered cells only (cov > 0). Strand correlation is
+# taken over cells carrying the allele on either strand. For stranded RNA, pass
+# min_strand_cor = -1 (which also relaxes n_cells_conf_detected from
+# fwd >= 2 & rev >= 2 to alt >= 2 unless require_both_strands = TRUE).
 identify_variants <- function(data, min_cells = 0, min_strand_cor = 0, min_vmr = 0,
-                              stabilise_variance = TRUE, low_coverage_threshold = 10) {
+                              stabilise_variance = TRUE, low_coverage_threshold = 10,
+                              require_both_strands = min_strand_cor >= 0) {
   n_cells <- nrow(data$cells)
   cov_all <- data$mats$coverage
 
@@ -130,11 +138,13 @@ identify_variants <- function(data, min_cells = 0, min_strand_cor = 0, min_vmr =
       n_low <- n_cells - colSums(high)
       total <- colSums(af) + n_low * bulk
       total_sq <- colSums(af^2) + n_low * bulk^2
+      variance <- (total_sq - total^2 / n_cells) / (n_cells - 1)
     } else {
+      n_cov <- colSums(cov > 0)
       total <- colSums(af)
       total_sq <- colSums(af^2)
+      variance <- ifelse(n_cov > 1, (total_sq - total^2 / n_cov) / (n_cov - 1), 0)
     }
-    variance <- (total_sq - total^2 / n_cells) / (n_cells - 1)
 
     n <- colSums(alt > 0)
     f <- colSums(fwd)
@@ -142,6 +152,7 @@ identify_variants <- function(data, min_cells = 0, min_strand_cor = 0, min_vmr =
     covar <- n * colSums(fwd * rev) - f * r
     spread <- (n * colSums(fwd^2) - f^2) * (n * colSums(rev^2) - r^2)
     strand_cor <- ifelse(n > 1 & spread > 0, covar / sqrt(spread), 0)
+    conf_detected <- if (require_both_strands) colSums(fwd >= 2 & rev >= 2) else colSums(alt >= 2)
 
     tibble(
       position = idx,
@@ -150,7 +161,7 @@ identify_variants <- function(data, min_cells = 0, min_strand_cor = 0, min_vmr =
       mean = bulk,
       vmr = variance / (bulk + 1e-11),
       n_cells_detected = n,
-      n_cells_conf_detected = colSums(fwd >= 2 & rev >= 2),
+      n_cells_conf_detected = conf_detected,
       strand_correlation = strand_cor
     )
   })

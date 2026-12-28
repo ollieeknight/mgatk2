@@ -37,7 +37,14 @@ def process_shards(bam_path, config, barcodes, writer) -> dict:
         workers,
     )
 
-    totals = {"total_reads": 0, "duplicate_reads": 0, "kept_reads": 0, "cells_passed": 0}
+    totals = {
+        "total_reads": 0,
+        "duplicate_reads": 0,
+        "kept_reads": 0,
+        "cells_passed": 0,
+        "umi_missing_reads": 0,
+        "saturated_positions": 0,
+    }
 
     def absorb(result):
         writer.write_shard(result, barcodes)
@@ -45,6 +52,8 @@ def process_shards(bam_path, config, barcodes, writer) -> dict:
         totals["duplicate_reads"] += result.duplicate_reads
         totals["kept_reads"] += int(result.n_reads.sum())
         totals["cells_passed"] += int(np.count_nonzero(result.kept))
+        totals["umi_missing_reads"] += result.umi_missing_reads
+        totals["saturated_positions"] += result.saturated_positions
 
     with tqdm(total=n_cells, desc="Counting cells", unit="cell") as progress:
         if workers <= 1:
