@@ -30,7 +30,11 @@ def load_barcodes(
     metadata = None
     if barcode_file is None:
         barcodes = extract_barcodes_from_bam(
-            bam_path, config.barcode_tag, config.mito_chr, min_barcode_reads
+            bam_path,
+            config.barcode_tag,
+            config.mito_chr,
+            min_barcode_reads,
+            skip_duplicates=not config.skip_deduplication,
         )
         if not barcodes:
             raise InvalidInputError(
@@ -96,6 +100,7 @@ def run_metadata(
             "skip_deduplication": config.skip_deduplication,
             "use_fragment_length_dedup": config.use_fragment_length_dedup,
             "use_umi_dedup": config.use_umi_dedup,
+            "umi_tag": config.umi_tag,
             "barcode_tag": config.barcode_tag,
             "assay": assay,
             # Size only: the full position set is recoverable from the BED.
@@ -157,6 +162,20 @@ def run_pipeline(
         f"{cells_passed:,}",
         totals["kept_reads"] / cells_passed,
     )
+    if config.use_umi_dedup and not config.skip_deduplication:
+        considered = totals["kept_reads"] + totals["duplicate_reads"]
+        if considered and totals["umi_missing_reads"] == considered:
+            logger.warning(
+                "No reads carried UMI tag '%s'; fell back to alignment_start deduplication. "
+                "Pass --umi-tag if your BAM uses another tag (e.g. UR, MI, RX).",
+                config.umi_tag,
+            )
+    if totals["saturated_positions"]:
+        logger.warning(
+            "%s (cell, position) entries exceeded uint16 max (65535) and were capped; "
+            "allele fractions at saturated positions may be distorted.",
+            f"{totals['saturated_positions']:,}",
+        )
 
     qc_dir = output_dir / "qc"
     writer.finalize(qc_dir)

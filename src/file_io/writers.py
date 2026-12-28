@@ -120,7 +120,8 @@ class IncrementalHDF5Writer:
             ("median_depth", np.float32),
             ("max_depth", np.uint16),
             ("genome_coverage", np.float32),
-            ("total_bases", np.float32),
+            ("total_bases", np.int64),
+            ("n_reads", np.int64),
         ):
             self.metadata_file.create_dataset(
                 name, shape=(self.n_barcodes,), dtype=dtype, fillvalue=0
@@ -146,6 +147,7 @@ class IncrementalHDF5Writer:
         self.metadata_file["max_depth"][lo:hi] = result.max_depth
         self.metadata_file["genome_coverage"][lo:hi] = result.coverage_breadth
         self.metadata_file["total_bases"][lo:hi] = result.total_bases
+        self.metadata_file["n_reads"][lo:hi] = result.n_reads
 
         self.base_totals += result.base_totals
         self.cell_stats.extend(_cell_stat_rows(result, barcodes))

@@ -469,9 +469,16 @@ def singlecell_options(preset: str):
             default=defaults["dedup_mode"],
             show_default=True,
             help=(
-                "Deduplication strategy. umi collapses reads sharing a cell and UB tag "
+                "Deduplication strategy. umi collapses reads sharing a cell and UMI tag "
                 "within 500bp, falling back to alignment_start when the tag is absent."
             ),
+        ),
+        click.option(
+            "--umi-tag",
+            "umi_tag",
+            default="UB",
+            show_default=True,
+            help="BAM tag holding the UMI when --deduplication umi is active",
         ),
         click.option(
             "--format",

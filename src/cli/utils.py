@@ -22,16 +22,21 @@ logger = logging.getLogger(__name__)
 def auto_detect_10x_structure(
     bam_path: str, barcode_file: str | None = None
 ) -> tuple[str, str | None]:
-    """Auto-detect 10x Genomics output structure (scATAC or 10x Multi)"""
+    """Auto-detect 10x Genomics output structure (scATAC, scRNA GEX, or 10x Multi)."""
     path = Path(bam_path)
 
     if path.is_dir():
-        candidates = [path / "possorted_bam.bam", path / "outs" / "possorted_bam.bam"]
+        candidates = [
+            path / "possorted_bam.bam",
+            path / "outs" / "possorted_bam.bam",
+            path / "possorted_genome_bam.bam",
+            path / "outs" / "possorted_genome_bam.bam",
+        ]
         bam_file = next((candidate for candidate in candidates if candidate.exists()), None)
         if bam_file is None:
             bam_file = _find_10x_multi_bam(path)
         if bam_file is None:
-            logger.warning(f"No possorted_bam.bam found in {path}")
+            logger.warning(f"No 10x alignment BAM found in {path}")
         else:
             bam_path = str(bam_file)
             if not barcode_file:
@@ -66,6 +71,8 @@ def _find_barcode_file(directory: Path) -> str | None:
         "sample_filtered_barcodes.csv",
         "filtered_peak_bc_matrix/barcodes.tsv",
         "filtered_tf_bc_matrix/barcodes.tsv.gz",
+        "filtered_feature_bc_matrix/barcodes.tsv.gz",
+        "filtered_feature_bc_matrix/barcodes.tsv",
     ]:
         if (directory / name).exists():
             return str(directory / name)
@@ -156,6 +163,7 @@ def run_pipeline_command(
     max_strand_bias=1.0,
     min_distance_from_end=5,
     dedup_mode="alignment_and_fragment_length",
+    umi_tag="UB",
     output_format="hdf5",
     dry_run=False,
     nh_max=0,
@@ -186,6 +194,7 @@ def run_pipeline_command(
             skip_deduplication=dedup_mode == "none",
             use_fragment_length_dedup=dedup_mode == "alignment_and_fragment_length",
             use_umi_dedup=dedup_mode == "umi",
+            umi_tag=umi_tag,
             n_cores=determine_cores(ncores),
             max_memory_gb=max_memory,
             min_reads_per_cell=min_reads,
