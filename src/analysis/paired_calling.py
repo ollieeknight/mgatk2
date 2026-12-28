@@ -15,6 +15,7 @@ from analysis.quality_stats import (
     rank_sum,
 )
 from core.config import PairedConfig
+from processing.pileup import MIN_STRAND_BIAS_COUNT
 
 # Below this, an estimated substitution error rate is indistinguishable from
 # having seen no errors at all, and the binomial test stops being meaningful.
@@ -23,10 +24,6 @@ MIN_ERROR_RATE = 1e-6
 # Shared by every per-allele artefact test; deliberately strict, because all of
 # them are run at every observed allele across the genome.
 ARTEFACT_P = 0.001
-
-# Minimum tumour alternate count before the raw strand-imbalance ratio fires
-# independently of strand_p (at n=3, 3:0 occurs 25% of the time by chance).
-MIN_STRAND_RATIO_COUNT = 6
 
 # Power threshold for ruling out a germline NuMT when normal_ac == 0:
 # P(0 reads in normal | AF = tumor_af) < 0.05 means normal depth was sufficient.
@@ -296,7 +293,7 @@ def _filters(row: dict, config: PairedConfig, blacklist: set[int], length: int) 
     if unresolved_edge(row["pos"], length, config):
         filters.append("CIRCULAR_EDGE_UNRESOLVED")
     if row["strand_p"] < ARTEFACT_P or (
-        row["tumor_ac"] >= MIN_STRAND_RATIO_COUNT
+        row["tumor_ac"] >= MIN_STRAND_BIAS_COUNT
         and _strand_bias(row["tumor_alt_fwd"], row["tumor_alt_rev"]) > config.max_strand_bias
     ):
         filters.append("STRAND_BIAS")
